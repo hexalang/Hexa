@@ -6244,26 +6244,16 @@ class GenCxx {
 		let lb = String.fromCharCode(123)
 		let rb = String.fromCharCode(125)
 		let nl = String.fromCharCode(10)
-		var r = '// F11 live-object registry (side table, host-mirror safe)' + nl
-		r += 'static void** hexaLiveList_ = nullptr;' + nl
-		r += 'static size_t hexaLiveNum_ = 0;' + nl
-		r += 'static size_t hexaLiveCap_ = 0;' + nl
 		// F11 pressure trigger (alloc-path sweep): managed births drive the
 		// sweep, so bursty allocators can't outrun the 600-pump cadence.
 		// Prototype rides here (hexaSweep is defined later in this TU);
 		// the sweep's own sweeping_ guard makes nested triggers (user
 		// @destructors that allocate) safe no-ops. Mode 4 (off) still pays
 		// a scan per interval — acceptable for a manual triage mode.
-		r += 'static void hexaSweep(void);' + nl
-		r += 'static uint8_t hexaSweepVerbose_ = (uint8_t)0;' + nl
 		// Pressure trigger: 65536 births (was 8192). Each sweep is O(live list)
 		// and the live list reaches ~400k, so a tight trigger means sweeps run
 		// dozens of times per second inside ordinary allocation — that is a
 		// multi-second stall, not a saving.
-		r += 'static size_t hexaAllocSinceSweep_ = 0;' + nl
-		r += 'static void hexaRegisterLive_(void* p) ' + lb + ' if (p == nullptr) return; if (hexaLiveNum_ >= hexaLiveCap_) ' + lb + ' size_t ncap = hexaLiveCap_ == (size_t)0 ? (size_t)4096 : hexaLiveCap_ * (size_t)2; void** nn = (void**)(HEXA_RAW_NEW(sizeof(void*) * ncap)); for (size_t i = (size_t)0; i < hexaLiveNum_; i++) nn[i] = hexaLiveList_[i]; if (hexaLiveList_ != nullptr) HEXA_FREE(hexaLiveList_, sizeof(void*) * hexaLiveCap_); hexaLiveList_ = nn; hexaLiveCap_ = ncap; ' + rb + ' hexaLiveList_[hexaLiveNum_] = p; hexaLiveNum_++; if (++hexaAllocSinceSweep_ >= (size_t)65536) ' + lb + ' hexaAllocSinceSweep_ = 0; hexaSweep(); ' + rb + rb + nl
-		r += 'static size_t hexaLiveCount_(void) ' + lb + ' return hexaLiveNum_; ' + rb + nl
-		r += 'static void hexaSweepCensus(void) ' + lb + ' size_t live_ = hexaLiveNum_; size_t zero_ = (size_t)0; size_t null_ = (size_t)0; size_t stringLive_ = (size_t)0; size_t stringBytes_ = (size_t)0; for (size_t i_ = (size_t)0; i_ < hexaLiveNum_; i_++) ' + lb + ' void* p_ = hexaLiveList_[i_]; if (p_ == nullptr) continue; int64_t v_ = (int64_t)p_; if (v_ >= (int64_t)-65535 && v_ <= (int64_t)65535) continue; const void* tag_ = ((const void**)(p_))[0]; if (tag_ == nullptr) ' + lb + ' null_++; continue; ' + rb + ' if (tag_ == (const void*)(&String__$)) ' + lb + ' stringLive_++; stringBytes_ += (size_t)(((String_*)(p_))->bytesLength_); ' + rb + ' if (((const struct HexaHeader_*)(p_))->rc_ == (int32_t)0) zero_++; ' + rb + ' FILE* f_ = fopen("sweep-census.log", "a"); if (f_ != nullptr) ' + lb + ' fprintf(f_, "sweep-census live=%llu zero=%llu nullTag=%llu stringLive=%llu stringBytes=%llu", (unsigned long long)live_, (unsigned long long)zero_, (unsigned long long)null_, (unsigned long long)stringLive_, (unsigned long long)stringBytes_); fputc(10, f_); fclose(f_); ' + rb + rb + nl
 		var r = '// F11 live-object census (walks the intrusive in-use pads; D6)' + nl
 		r += 'static void hexaSweepCensus(void) ' + lb + ' size_t live_ = hexaLiveNum_; size_t zero_ = (size_t)0; size_t null_ = (size_t)0; size_t stringLive_ = (size_t)0; size_t stringBytes_ = (size_t)0; for (size_t gi_ = (size_t)0; gi_ < HEXA_GROUP_COUNT; gi_++) ' + lb + ' for (struct HexaPad_* d_ = hexaGroups_[gi_].inUse_; d_ != nullptr; d_ = d_->next_) ' + lb + ' void* p_ = (void*)((char*)d_ + HEXA_PAD); const void* tag_ = ((const void**)(p_))[0]; if (tag_ == nullptr) ' + lb + ' null_++; continue; ' + rb + ' if (tag_ == (const void*)(&String__$)) ' + lb + ' stringLive_++; stringBytes_ += (size_t)(((String_*)(p_))->bytesLength_); ' + rb + ' if (((const struct HexaHeader_*)(p_))->rc_ == (int32_t)0) zero_++; ' + rb + ' ' + rb + ' FILE* f_ = fopen("sweep-census.log", "a"); if (f_ != nullptr) ' + lb + ' fprintf(f_, "sweep-census live=%llu zero=%llu nullTag=%llu stringLive=%llu stringBytes=%llu", (unsigned long long)live_, (unsigned long long)zero_, (unsigned long long)null_, (unsigned long long)stringLive_, (unsigned long long)stringBytes_); fputc(10, f_); fclose(f_); ' + rb + rb + nl
 		return r
@@ -6309,23 +6299,6 @@ class GenCxx {
 		r += 'if (tag_ == (const void*)(&FatPair__$)) return "FatPair";' + nl
 		r += 'if (tag_ == (const void*)(&HexaNone__$)) return "Null";' + nl
 		r += 'return "?";' + nl
-		r += rb + nl
-		r += 'static const void* hexaReflectLast_ = nullptr;' + nl
-		r += 'uint8_t HexaHasReflect_(const void* tag_) ' + lb + nl
-		r += 'if (tag_ == (const void*)(&AnyObject__$)) return (uint8_t)1;' + nl
-		r += 'if (tag_ == (const void*)(&AnyInt__$)) return (uint8_t)1;' + nl
-		r += 'if (tag_ == (const void*)(&AnyFloat__$)) return (uint8_t)1;' + nl
-		r += 'if (tag_ == (const void*)(&AnyTrue__$)) return (uint8_t)1;' + nl
-		r += 'if (tag_ == (const void*)(&AnyFalse__$)) return (uint8_t)1;' + nl
-		r += 'if (tag_ == (const void*)(&FatPair__$)) return (uint8_t)1;' + nl
-		r += 'if (tag_ == (const void*)(&String__$)) return (uint8_t)1;' + nl
-		r += 'if (tag_ == (const void*)(&HexaNone__$)) return (uint8_t)1;' + nl
-		r += 'if (tag_ == hexaReflectLast_) return (uint8_t)1;' + nl
-
-		for n in vtableClasses {
-			r += 'if (tag_ == (const void*)(&' + n + '__$)) ' + lb + ' hexaReflectLast_ = tag_; return (uint8_t)1; ' + rb + nl
-		}
-		r += 'return (uint8_t)0;' + nl
 		r += rb + nl
 		r += 'uint8_t HexaHasReflect_(const void* tag_) ' + lb + ' return (uint8_t)(tag_ != nullptr); ' + rb + nl
 		// `hexaUnref` (compile prologue) exempts interned strings from the
@@ -6389,30 +6362,11 @@ class GenCxx {
 		}
 		r += rb + ';' + nl
 		r += 'static uint8_t hexaTagIsArray_(const void* tag_) ' + lb + ' for (size_t i_ = (size_t)0; i_ < sizeof(hexaArrayTags_)/sizeof(hexaArrayTags_[0]); i_++) ' + lb + ' if (hexaArrayTags_[i_] != nullptr && hexaArrayTags_[i_] == tag_) return (uint8_t)1; ' + rb + ' return (uint8_t)0; ' + rb + nl
-		r += 'static void hexaSweep(void) ' + lb + nl
-		r += 'static uint8_t sweeping_ = 0;' + nl
-		r += 'if (sweeping_ != (uint8_t)0) return;' + nl
-		r += 'sweeping_ = 1;' + nl
-		r += 'static int mode_ = -1;' + nl
-		r += 'if (mode_ < 0) ' + lb + ' mode_ = 0; const char* e_ = getenv("HEXA_SWEEP_MODE"); if (e_ != nullptr) mode_ = atoi(e_); ' + rb + nl
-		r += 'static int victims_ = 0; victims_ = 0;' + nl
 		// Victim logging is DIAGNOSTIC and costs a fopen/fprintf/fclose per
 		// victim (up to 64) — with ~40 sweeps/second over a 400k-object live
 		// list that dominated the runtime and froze the message loop
 		// ("Not Responding" + 45 s stalls inside a JSON.parse). Opt in with
 		// HEXA_SWEEP_VERBOSE=1.
-		r += 'hexaSweepVerbose_ = (getenv("HEXA_SWEEP_VERBOSE") != nullptr) ? (uint8_t)1 : (uint8_t)0;' + nl
-		r += 'size_t freed_ = (size_t)0;' + nl
-		r += 'size_t strLive_ = (size_t)0;' + nl
-		r += 'size_t strBytes_ = (size_t)0;' + nl
-		r += 'size_t strMax_ = (size_t)0;' + nl
-		r += 'size_t strBig_ = (size_t)0;' + nl
-		r += 'size_t i_ = (size_t)0;' + nl
-		r += 'while (i_ < hexaLiveNum_) ' + lb + nl
-		r += 'void* p_ = hexaLiveList_[i_];' + nl
-		r += 'if (p_ == nullptr) ' + lb + ' hexaLiveNum_--; if (i_ < hexaLiveNum_) hexaLiveList_[i_] = hexaLiveList_[hexaLiveNum_]; continue; ' + rb + nl
-		r += 'int64_t v_ = (int64_t)p_;' + nl
-		r += 'if (v_ >= (int64_t)-65535 && v_ <= (int64_t)65535) ' + lb + ' hexaLiveNum_--; if (i_ < hexaLiveNum_) hexaLiveList_[i_] = hexaLiveList_[hexaLiveNum_]; continue; ' + rb + nl
 		r += 'static void hexaHistDump(void) ' + lb + ' hexaHistDumpImpl_(hexaTagName_); ' + rb + nl
 		r += 'static size_t hexaSweepFreed_ = (size_t)0;' + nl
 		r += 'static size_t hexaStrLive_ = (size_t)0;' + nl
@@ -6430,10 +6384,6 @@ class GenCxx {
 		r += 'struct HexaPad_* nd_ = d_->next_;' + nl
 		r += 'void* p_ = (void*)((char*)d_ + HEXA_PAD);' + nl
 		r += 'const void* tag_ = ((const void**)(p_))[0];' + nl
-		r += 'if (tag_ == (const void*)(&String__$)) ' + lb + ' strLive_++; strBytes_ += (size_t)(((String_*)(p_))->bytesLength_); if ((size_t)(((String_*)(p_))->bytesLength_) > strMax_) strMax_ = (size_t)(((String_*)(p_))->bytesLength_); if ((size_t)(((String_*)(p_))->bytesLength_) >= (size_t)1048576) strBig_++; ' + rb + nl
-		r += 'if (tag_ == nullptr) ' + lb + ' i_++; continue; ' + rb + nl
-		r += 'if (((const struct HexaHeader_*)(p_))->rc_ != (int32_t)0) ' + lb + ' i_++; continue; ' + rb + nl
-		r += 'if (mode_ == 4) ' + lb + ' i_++; continue; ' + rb + nl
 		// D2 "interned globals are immortal", enforced operationally: `String`
 		// objects are RETIRED from the live set (never destroyed/freed) in
 		// every mode. Proof that freeing them is still unsound: with strings
@@ -6443,10 +6393,6 @@ class GenCxx {
 		// and later readers AV on the freed header. Cost: interned strings
 		// leak until the allocator can count shared ownership (tracked in
 		// docs/target-c.md F11).
-		r += 'if (tag_ == (const void*)(&String__$)) ' + lb + ' hexaLiveNum_--; if (i_ < hexaLiveNum_) hexaLiveList_[i_] = hexaLiveList_[hexaLiveNum_]; continue; ' + rb + nl
-		r += 'if (mode_ == 2 && hexaTagIsArray_(tag_)) ' + lb + ' i_++; continue; ' + rb + nl
-		r += 'if (mode_ == 3) ' + lb + ' void (*dd_)(void*) = HexaHasReflect_(tag_) ? HexaReflectFor_(tag_)->destroy_ : HexaDestroyLookup_(tag_); if (dd_ != nullptr) ' + lb + ' i_++; continue; ' + rb + ' ' + rb + nl
-		r += 'if (victims_ < 64) ' + lb + ' victims_++; if (hexaSweepVerbose_ != (uint8_t)0) ' + lb + ' FILE* vf_ = fopen("sweep-census.log", "a"); if (vf_ != nullptr) ' + lb + ' fprintf(vf_, "sweep-victim %s %p", (HexaHasReflect_(tag_) ? HexaReflectFor_(tag_)->className_() : hexaTagName_(tag_)), p_); if (tag_ == (const void*)(&String__$)) ' + lb + ' String_* s_ = (String_*)(p_); fprintf(vf_, " len=%d", (int)s_->length_); int32_t n_ = s_->length_ < (int32_t)12 ? s_->length_ : (int32_t)12; for (int32_t k_ = (int32_t)0; k_ < n_; k_++) fprintf(vf_, " %04x", (unsigned)(s_->bytes_[k_])); ' + rb + ' fputc(10, vf_); fclose(vf_); ' + rb + ' ' + rb + ' ' + rb + nl
 		r += 'if (tag_ == (const void*)(&String__$)) ' + lb + ' hexaStrLive_++; hexaStrBytes_ += (size_t)(((String_*)(p_))->bytesLength_); if ((size_t)(((String_*)(p_))->bytesLength_) > hexaStrMax_) hexaStrMax_ = (size_t)(((String_*)(p_))->bytesLength_); if ((size_t)(((String_*)(p_))->bytesLength_) >= (size_t)1048576) hexaStrBig_++; ' + rb + nl
 		r += 'if (tag_ == nullptr) ' + lb + ' prev_ = d_; d_ = nd_; continue; ' + rb + nl
 		r += 'if (((const struct HexaHeader_*)(p_))->rc_ != (int32_t)0) ' + lb + ' prev_ = d_; d_ = nd_; continue; ' + rb + nl
@@ -6457,20 +6403,31 @@ class GenCxx {
 		r += 'if (hexaVictims_ < 64) ' + lb + ' hexaVictims_++; if (hexaSweepVerbose_ != (uint8_t)0) ' + lb + ' struct HexaReflect_* vrf_ = HexaReflectFor_(tag_); FILE* vf_ = fopen("sweep-census.log", "a"); if (vf_ != nullptr) ' + lb + ' fprintf(vf_, "sweep-victim %s %p", (vrf_ != nullptr ? vrf_->className_() : hexaTagName_(tag_)), p_); if (tag_ == (const void*)(&String__$)) ' + lb + ' String_* s_ = (String_*)(p_); fprintf(vf_, " len=%d", (int)s_->length_); int32_t n_ = s_->length_ < (int32_t)12 ? s_->length_ : (int32_t)12; for (int32_t k_ = (int32_t)0; k_ < n_; k_++) fprintf(vf_, " %04x", (unsigned)(s_->bytes_[k_])); ' + rb + ' fputc(10, vf_); fclose(vf_); ' + rb + ' ' + rb + ' ' + rb + nl
 		r += 'const uint8_t* fw_ = HexaReflectFor_(tag_)->fields_; void* fc_ = (void*)p_; uint8_t fd_ = (uint8_t)0;' + nl
 		r += 'while ((fd_ = *fw_++) != (uint8_t)0) ' + lb + ' fc_ = (void*)((char*)fc_ + (size_t)fd_); void* slot_ = *(void**)fc_; if (slot_ != nullptr) hexaUnref(slot_); ' + rb + nl
-		r += 'if (tag_ == (const void*)(&AnyObject__$)) ' + lb + ' AnyObject_* o_ = (AnyObject_*)(p_); if (o_->entries_ != nullptr) ' + lb + ' for (size_t j_ = (size_t)0; j_ < (size_t)o_->count_; j_++) ' + lb + ' if (o_->entries_[j_].k_ != nullptr) hexaUnref((void*)(o_->entries_[j_].k_)); if (o_->entries_[j_].v_ != nullptr) hexaUnref((void*)(o_->entries_[j_].v_)); ' + rb + ' HEXA_FREE(o_->entries_, 0); ' + rb + ' ' + rb + ' else if (tag_ == (const void*)(&FatPair__$)) ' + lb + ' FatPair_* fp_ = (FatPair_*)(p_); if (fp_->env_ != nullptr && !((int64_t)(fp_->env_) >= (int64_t)-65535 && (int64_t)(fp_->env_) <= (int64_t)65535)) hexaUnref(fp_->env_); ' + rb + ' else ' + lb + ' void (*d_)(void*) = HexaHasReflect_(tag_) ? HexaReflectFor_(tag_)->destroy_ : HexaDestroyLookup_(tag_); if (d_ != nullptr) d_(p_); ' + rb + nl
 		// D6 unlink (Batch-1 leak/corruption fix): a freed interned String must
 		// leave `stringBuckets_` BEFORE `HEXA_FREE` — string identity is the
 		// pointer, so a freed-but-linked bucket head corrupts every later
 		// intern (the victim-block `HEXA_ASSERT(inb_ == 0)` above stays as the
 		// tripwire proving the unlink ran: it checks pre-unlink state).
-		r += 'HEXA_FREE(p_, 0);' + nl
-		r += 'hexaLiveNum_--;' + nl
-		r += 'if (i_ < hexaLiveNum_) hexaLiveList_[i_] = hexaLiveList_[hexaLiveNum_];' + nl
-		r += 'freed_++;' + nl
+		r += 'if (tag_ == (const void*)(&AnyObject__$)) ' + lb + ' AnyObject_* o_ = (AnyObject_*)(p_); if (o_->entries_ != nullptr) ' + lb + ' for (size_t j_ = (size_t)0; j_ < (size_t)o_->count_; j_++) ' + lb + ' if (o_->entries_[j_].k_ != nullptr) hexaUnref((void*)(o_->entries_[j_].k_)); if (o_->entries_[j_].v_ != nullptr) hexaUnref((void*)(o_->entries_[j_].v_)); ' + rb + ' HEXA_FREE(o_->entries_, 0); ' + rb + ' ' + rb + ' else if (tag_ == (const void*)(&FatPair__$)) ' + lb + ' FatPair_* fp_ = (FatPair_*)(p_); if (fp_->env_ != nullptr) hexaUnref(fp_->env_); ' + rb + ' else ' + lb + ' struct HexaReflect_* rf_ = HexaReflectFor_(tag_); if (rf_ != nullptr && rf_->destroy_ != nullptr) rf_->destroy_(p_); ' + rb + nl
+		r += 'if (prev_ != nullptr) prev_->next_ = nd_; else g_->inUse_ = nd_;' + nl
+		r += 'g_->live_--; hexaLiveNum_--;' + nl
+		r += 'if (hexaGroupPools_(d_->group_) != (uint8_t)0) ' + lb + ' d_->next_ = g_->unused_; g_->unused_ = d_; ' + rb + ' else ' + lb + ' hexaPlatformRawFree(d_); ' + rb + nl
+		r += 'hexaSweepFreed_++;' + nl
+		r += 'd_ = nd_;' + nl
 		r += rb + nl
-		r += 'FILE* f_ = fopen("sweep-census.log", "a");' + nl
-		r += 'if (f_ != nullptr) ' + lb + ' struct HexaMemCounters_ mc_; mc_.cb_ = (unsigned long)sizeof(struct HexaMemCounters_); unsigned long long rssMB_ = (unsigned long long)0; unsigned long long comMB_ = (unsigned long long)0; if (K32GetProcessMemoryInfo(GetCurrentProcess(), (void*)&mc_, (unsigned long)sizeof(struct HexaMemCounters_))) ' + lb + ' rssMB_ = mc_.ws_ / ((unsigned long long)1048576); comMB_ = mc_.pagefile_ / ((unsigned long long)1048576); ' + rb + ' fprintf(f_, "sweep mode=%d freed=%llu live=%llu rssMB=%llu committedMB=%llu strLive=%llu strBytes=%llu strMax=%llu strBig=%llu", mode_, (unsigned long long)freed_, (unsigned long long)hexaLiveNum_, rssMB_, comMB_, (unsigned long long)strLive_, (unsigned long long)strBytes_, (unsigned long long)strMax_, (unsigned long long)strBig_); fputc(10, f_); fclose(f_); ' + rb + nl
-		r += 'sweeping_ = (uint8_t)0;' + nl
+		r += rb + nl
+		r += 'static void hexaSweep(void) ' + lb + nl
+		r += 'if (hexaSweeping_ != (uint8_t)0) return;' + nl
+		r += 'hexaSweeping_ = (uint8_t)1;' + nl
+		r += 'hexaSweepLatch_();' + nl
+		r += 'if (hexaSweepMode_ == 5) ' + lb + ' hexaSweeping_ = (uint8_t)0; return; ' + rb + nl
+		r += 'hexaSweepFreed_ = (size_t)0; hexaStrLive_ = (size_t)0; hexaStrBytes_ = (size_t)0; hexaStrMax_ = (size_t)0; hexaStrBig_ = (size_t)0;' + nl
+		r += 'for (size_t gi_ = (size_t)0; gi_ < HEXA_GROUP_COUNT; gi_++) hexaReclaimGroup_(&hexaGroups_[gi_]);' + nl
+		r += 'FILE* f_ = hexaCensusHandle_();' + nl
+		r += 'if (f_ != nullptr) ' + lb + ' struct HexaMemCounters_ mc_; mc_.cb_ = (unsigned long)sizeof(struct HexaMemCounters_); unsigned long long rssMB_ = (unsigned long long)0; unsigned long long comMB_ = (unsigned long long)0; if (K32GetProcessMemoryInfo(GetCurrentProcess(), (void*)&mc_, (unsigned long)sizeof(struct HexaMemCounters_))) ' + lb + ' rssMB_ = mc_.ws_ / ((unsigned long long)1048576); comMB_ = mc_.pagefile_ / ((unsigned long long)1048576); ' + rb + ' unsigned long long reused_ = (unsigned long long)0; unsigned long long groups_ = (unsigned long long)0; for (size_t gi_ = (size_t)0; gi_ < HEXA_GROUP_COUNT; gi_++) ' + lb + ' reused_ += (unsigned long long)hexaGroups_[gi_].reused_; if (hexaGroups_[gi_].live_ != (size_t)0) groups_++; ' + rb + ' fprintf(f_, "sweep mode=%d freed=%llu live=%llu rssMB=%llu committedMB=%llu strLive=%llu strBytes=%llu strMax=%llu strBig=%llu reused=%llu groups=%llu", hexaSweepMode_, (unsigned long long)hexaSweepFreed_, (unsigned long long)hexaLiveNum_, rssMB_, comMB_, (unsigned long long)hexaStrLive_, (unsigned long long)hexaStrBytes_, (unsigned long long)hexaStrMax_, (unsigned long long)hexaStrBig_, reused_, groups_); fputc(10, f_); fflush(f_); ' + rb + nl
+		r += 'hexaHistDump();' + nl
+		r += 'hexaFpDump_();' + nl
+		r += 'hexaSweeping_ = (uint8_t)0;' + nl
 		r += rb + nl
 		return r
 	}
