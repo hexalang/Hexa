@@ -171,10 +171,31 @@ int HEXA_MAIN(int, char **);
 		#endif
 struct HexaHeader_ { const void* _; int32_t rc_; };
 
+#define HEXA_PAD ((size_t)16)
+#define HEXA_GROUP_COUNT ((size_t)65)
+struct HexaPad_ { struct HexaPad_* next_; size_t group_; };
+struct HexaGroup_ { struct HexaPad_* inUse_; struct HexaPad_* unused_; size_t live_; size_t peak_; size_t nextTryAt_; size_t reused_; };
+static struct HexaGroup_ hexaGroups_[HEXA_GROUP_COUNT];
+static size_t hexaLiveNum_ = 0;
+static size_t hexaAllocSinceSweep_ = 0;
+static size_t hexaReclaimBudget_ = 0;
+static uint8_t hexaSweeping_ = (uint8_t)0;
+static int hexaSweepMode_ = -1;
+static uint8_t hexaSweepVerbose_ = (uint8_t)0;
+
+static void hexaSweepLatch_(void) {
+	if (hexaSweepMode_ >= 0) return;
+	hexaSweepMode_ = 0;
+	const char* e_ = getenv("HEXA_SWEEP_MODE");
+	if (e_ != nullptr) hexaSweepMode_ = atoi(e_);
+	hexaSweepVerbose_ = (getenv("HEXA_SWEEP_VERBOSE") != nullptr) ? (uint8_t)1 : (uint8_t)0;
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
-static void hexaRegisterLive_(void* p);
+static void hexaSweep(void);
+static void hexaReclaimGroup_(struct HexaGroup_* g_);
 #ifdef __cplusplus
 }
 #endif
@@ -204,11 +225,35 @@ static void* hexaPlatformRawAlloc(size_t z) {
 	#endif
 }
 
+static void hexaPlatformRawFree(void* p_) {
+	if (p_ == nullptr) return;
+	#ifdef _WIN32
+		HeapFree(GetProcessHeap(), 0, p_);
+	#else
+		free(p_);
+	#endif
+}
+
+static struct HexaPad_* hexaPadOf_(void* p_) { return (struct HexaPad_*)((char*)(p_) - HEXA_PAD); }
+static void* hexaPadObject_(struct HexaPad_* d_) { return (void*)((char*)(d_) + HEXA_PAD); }
+
+static size_t hexaGroupOf_(size_t z) {
+	size_t g_ = (z + HEXA_PAD - (size_t)1) / HEXA_PAD;
+	if (g_ == (size_t)0) g_ = (size_t)1;
+	if (g_ >= HEXA_GROUP_COUNT) g_ = HEXA_GROUP_COUNT - (size_t)1;
+	return g_;
+}
+static uint8_t hexaGroupPools_(size_t g_) { return (uint8_t)(g_ < HEXA_GROUP_COUNT - (size_t)1); }
+
 static void* hexaRawNewAt(size_t z, int line);
 static void* hexaCountedNewAt(size_t z, int line);
 #define HEXA_RAW_NEW(z) hexaRawNewAt((size_t)(z), __LINE__)
 #define HEXA_NEW(z)     hexaCountedNewAt((size_t)(z), __LINE__)
 
+#if defined(_MSC_VER)
+	#include <intrin.h>
+	#define HEXA_RET_ADDR() (_ReturnAddress())
+#else
 #endif
 
 // OOM diagnosis: HEXA_NEW call-site tracking (watchdog dumps top 10).
@@ -269,11 +314,71 @@ static void* hexaRawNewAt(size_t z, int line) {
 	#endif
 }
 static void* hexaCountedNewAt(size_t z, int line) {
-	void* p_ = hexaRawNewAt(z, line);
-	if (p_ == nullptr) return nullptr;
-	((struct HexaHeader_*)p_)->rc_ = (int32_t)1;
-	hexaRegisterLive_(p_);
-	return p_;
+	if (z == (size_t)0) z = (size_t)1;
+	size_t gidx_ = hexaGroupOf_(z);
+	struct HexaGroup_* g_ = &hexaGroups_[gidx_];
+	struct HexaPad_* d_ = g_->unused_;
+	if (d_ != nullptr) {
+		// Recycled block: same zeroed-memory contract as a fresh HeapAlloc
+		// (the emitter relies on it for omitted fields / `new` semantics).
+		// `z` bytes, not the group capacity: groups are chosen so that
+		// `group*HEXA_PAD >= z`, so this never writes past the request.
+		g_->unused_ = d_->next_;
+		memset((void*)((char*)d_ + HEXA_PAD), 0, z);
+		// `reused=`/`groups=` on the sweep line: proves the recycle list is
+		// actually serving births (a sweeper that only ever frees would show
+		// `reused=0` while RSS keeps climbing).
+		g_->reused_++;
+	} else {
+		// Allocate the GROUP's capacity, not the request. A recycled block
+		// must be able to serve ANY request routed to this size class, and
+		// HeapAlloc only guarantees the requested size (it is free to hand
+		// back exactly `z` usable bytes) — that mismatch is a memset overflow
+		// on the next pop, i.e. silent heap corruption. The "large" group is
+		// never recycled, so it allocates the exact request.
+		size_t allocZ_ = (hexaGroupPools_(gidx_) != (uint8_t)0) ? (gidx_ * HEXA_PAD + HEXA_PAD) : (z + HEXA_PAD);
+		d_ = (struct HexaPad_*)(hexaRawNewAt(allocZ_, line));
+		if (d_ == nullptr) return nullptr;
+	}
+	d_->group_ = gidx_;
+	d_->next_ = g_->inUse_;
+	g_->inUse_ = d_;
+	g_->live_++;
+	if (g_->live_ > g_->peak_) g_->peak_ = g_->live_;
+	hexaLiveNum_++;
+	((struct HexaHeader_*)((char*)d_ + HEXA_PAD))->rc_ = (int32_t)1;
+	// D6 self-budgeting: a group that ran dry reclaims ITS OWN dead entries
+	// (O(group)) instead of waiting for the periodic full pass. Two limits keep
+	// that from becoming the new hot spot: a GLOBAL rate limit (one attempt per
+	// `hexaReclaimBudget_` dry allocations) and a PER-GROUP growth back-off —
+	// after an attempt, the group is not walked again until it has grown by
+	// ~25 %. Without the back-off a large, fully-live group turns every dry
+	// allocation into a scan of its whole membership (measured: boot 6 s → 9 s).
+	// The `hexaSweeping_` guard makes a reclaim triggered by a user
+	// destructor's allocation a no-op.
+	if (g_->unused_ == nullptr && hexaSweeping_ == (uint8_t)0 && hexaGroupPools_(gidx_) != (uint8_t)0 && g_->live_ >= g_->nextTryAt_) {
+		if (hexaReclaimBudget_ == (size_t)0) {
+			hexaReclaimBudget_ = (size_t)2048;
+			hexaSweepLatch_();
+			// mode 4 = log only, mode 5 = OFF (no reclaim at all — the true
+			// baseline for "is this cost the sweeper?"; 4 still walks).
+			if (hexaSweepMode_ != 4 && hexaSweepMode_ != 5) {
+				hexaSweeping_ = (uint8_t)1;
+				hexaReclaimGroup_(g_);
+				hexaSweeping_ = (uint8_t)0;
+				g_->nextTryAt_ = g_->live_ + (g_->live_ / (size_t)4) + (size_t)64;
+			}
+		} else {
+			hexaReclaimBudget_--;
+		}
+	}
+	// Periodic full pass: the leak-debug aid / safety net for blocks whose
+	// group never goes dry (D6 keeps it OFF the hot path).
+	if (++hexaAllocSinceSweep_ >= (size_t)65536) {
+		hexaAllocSinceSweep_ = 0;
+		hexaSweep();
+	}
+	return (void*)((char*)d_ + HEXA_PAD);
 }
 
 //#define Array_$Null$int32_t$_ Array_$int32_t$_
@@ -461,14 +566,6 @@ struct HexaFinalUnref_ {
 // Forward
 struct String_;
 struct Any_;
-// Dynamic object surface for `Any` values — the generated dynamic paths
-// (`obj.field` via `let_`/`$set`, `Any`→primitive conversions) call these.
-// Phase 1: stubs that keep every call site compiling; real reflection
-// (accessor tables, JS-truthiness per D7) lands with F10.
-// `AnyValue_` is the call/get proxy: `any->let_(name)` and `proxy(args...)`
-// return it so DYNAMIC CHAINS (`path_->let_(L"join")(a, b)->let_(...)`) type
-// check; every operation is a no-op placeholder (Phase 1 acceptance: the API
-// exists, semantics land with F10/F9)
 struct AnyValue_ {
 	struct Any_* value_;
 	// Chains `proxy->member(...)` back through `Any_` (never null)
@@ -589,14 +686,8 @@ static uint8_t hexaTagIsArray_(const void* tag_);
 #endif
 // Owner is a plain counter: EVERY counted slot holds a real header, because
 // `null` is an object (the `HexaNone_` sentinel, emitted in the Forward
-// D2 producers are converted: `Array<T>` slot clears (`data[i] = null`),
-// `slotsAlloc<T>` fills, class/struct/interface literal field defaults (incl.
-// omitted fields), global initializers, generic-erased `= null` field defaults
-// (`Map.nullValue`), and every dynamic-get miss (`Any_objectGet_`,
-// `AnyObject_hiddenDynGet_`, per-class `*_hiddenDynGet_`, `Any_dynGet_`,
-// `Any_indexGet_`) all emit the `HexaNone_` sentinel instead of a raw zero.
-#define hexaRef(p)   ((void)((p) && (((struct HexaHeader_*)(void*)(p))->rc_++)))
-#define hexaUnref(p) ((void)((p) && (((struct HexaHeader_*)(void*)(p))->rc_--)))
+#define hexaRef(p)   ((void)(++(((struct HexaHeader_*)(void*)(p))->rc_)))
+#define hexaUnref(p) ((void)(--(((struct HexaHeader_*)(void*)(p))->rc_)))
 
 // ── null sentinel (D2) ──────────────────────────────────────────────────────
 // The single representation of `null` for managed (`Foo_*`) and `Any` slots.
@@ -691,7 +782,6 @@ static void hexaRcCheck_(void* p, int32_t rc_after_, void* caller_) {
 }
 #undef hexaUnref
 // #define hexaUnref(p) do { void* _hu_ = (void*)(p); int32_t _hr_ = --(((struct HexaHeader_*)_hu_)->rc_); hexaRcCheck_(_hu_, _hr_, HEXA_SITE_ADDR()); } while (0)
-#define hexaUnref(p) { void* _hu_ = (void*)(p); int32_t _hr_ = --(((struct HexaHeader_*)_hu_)->rc_); hexaRcCheck_(_hu_, _hr_, HEXA_SITE_ADDR()); }
 #endif // HEXA_RC_TRACE
 static void hexaUnrefPromise_(void* p_) { hexaUnref(p_); }
 // D4 scope guard: `DeferRefDec` lowers to one of these per retained value
