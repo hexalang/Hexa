@@ -102,6 +102,24 @@ Runtime prologue/epilogue comes from disk:
 - Scope discipline: RAII guards are emitted in the same `Block` that owns the `RefInc`, in LIFO
   order (last declared, first released). `metaBlock` temps and IIFE boundaries need explicit rules (F4).
 
+### D4a. Ownership at a call boundary: the callee retains, the caller releases mints
+- Every Hexa function body opens with `hexaRef(param)` + a matching `DeferRefDec` per **managed**
+  parameter (`ArcInserter`, `arc.hexa`), elided only when `funcArgEscape` proves the parameter
+  never escapes — in which case the callee neither retains nor releases. A `declare`d / native
+  (`project.native`) callee does neither.
+- Every managed result is published at **+1** for the caller: `X_$new_` returns the `HEXA_NEW`
+  birth share, and a `return` of a borrowed value emits `return temp_ret_; hexaRef(temp_ret_);`.
+- Therefore a value the CALL SITE mints into a **consumer position** — a callee argument, a bag
+  entry (`Any_objectSet_`), an array/map slot (`$from_`) — has no owner unless the caller releases
+  it, and it settles at `rc == 1` (never swept). `genC`'s `exprMints` / `mintGuardText` hoist such
+  a value into a `_$mgN` temp with a `HexaDeferCountedDecPtr_` guard for exactly those positions
+  (`printCallArguments`, `printCallArgumentsVirtual`, `printAnyObjectLit`, `printContainerElement`).
+- A position that keeps the birth share instead (var init, raw field/global store — `printInitializerStored`)
+  must NOT be guarded; that is what `inStaticInit`/`noMetaHoist` mark. The flag is set for LOCAL
+  `var` initializers too, so it must never gate a *nested* consumer guard.
+- Omitted optional managed arguments are padded with the `&HexaNone_` sentinel (`padValue`, and the
+  dynamic-call argv thunks), never a raw zero: the callee retains them and `hexaRef` is `rc_++`.
+
 ### D5. C++ exception mechanism is required for ARC; pure-C output panics
 - ARC without unwinding-safe release leaks (or double-frees) on throws. C offers nothing
   compatible (`setjmp/longjmp` don't run cleanups; error-code threading would require rewriting
@@ -786,7 +804,7 @@ with location; multi-catch order respected.
 - INCOMPLETE Nov 2026 (staged, reverted to green for sign-off — next implementor owns): `Any_indexGet/Set(Any obj, Any key)` central helper (String fast-path → bag/hidden `dyn_*`; Int → hidden `index_*` via `unbox`; else `unboxString` → `dyn_*`; arrays/Strings → null for now, no assert) + `genC Index` thin calls to it (no per-site ternary bloat) + `reflectPost` `Index(anyBag,"lit")→Dot(anyBag,lit)` lowering (D8: generators thin); blocked by `C2065 EvalError__$/Set_$String__$…` (vtableClasses includes names with no `__$` emitted — likely duplicates/template guard — needs separate ticket; parse also needed one extra `}` before `vtableClasses.push`, user-spotted).
 - [ ] F10.1 Define `Any` metadata/vtable surface needed by `genC` dynamic paths (`let_/$set/get_/set_`).
 - [ ] F10.2 Scope `JSON.parse` return ownership under ARC (who retains the tree?).
-- [ ] F10.3 Closure dynamic-call thunk (DECIDED Oct 2026; replaces the C++ `AnyValue_` template proxy before any LLVM/pure-C backend): per-closure thunk with fixed C ABI `Any_* (*call)(void* env, Any** argv, int32_t argc)` — unboxes args with D7 coercions, invokes the real native function, boxes the result. ARC contract: args borrowed (caller-side temp+`DeferRefDec` guards already cover this), return +1, env borrowed; arity: missing args read as null-`Any`, extras ignored (D7). Call sites use stack arrays (`Any_* argv[] = {...}`), no heap. Trigger: `ClassBinaryInterface.Closure` on the helper class (added S4a; helpers are `Closure`). Thunks (`closure$N$call_`) emitted S4b as additive dead code (`Any_**` ABI fixed); dynamic calls still via the `AnyValue_` proxy until wired.
+- [ ] F10.3 Closure dynamic-call thunk (DECIDED Oct 2026; replaces the C++ `AnyValue_` template proxy before any LLVM/pure-C backend): per-closure thunk with fixed C ABI `Any_* (*call)(void* env, Any** argv, int32_t argc)` — unboxes args with D7 coercions, invokes the real native function, boxes the result. ARC contract: args borrowed (caller-side temp+`DeferRefDec` guards already cover this), return +1, env borrowed; arity: missing args read as null-`Any`, extras ignored (D7). Call sites use stack arrays (`Any_* argv[] = {...}`), no heap. Trigger: `ClassBinaryInterface.Closure` on the helper class (added S4a; helpers are `Closure`). Thunks (`closure$N$call_`) emitted S4b as additive dead code (`Any_**` ABI fixed); dynamic calls still via the `AnyValue_` proxy until wired. **DONE Nov 2026 — the proxy is DELETED:** a non-callable dynamic callee answers the `&HexaNone_` sentinel (same as the by-name path and `Hexa_CallNotCallable_`) and the pointer/dynamic binop arm throws at emit time (zero sites on the Perfide and Tests natives); `library/cxx/hexa.c` no longer defines `AnyValue_`, `HEXA_ANY_BINOP`, `Any_::let_`, `Any_::$set` or `Any_::operator()`. Nothing in the runtime converts "to any type and returns `T()`" any more — a missing lowering must be a compile error, not a stub.
 - Q: does reflection reuse fat-pair/sentinel machinery, or need its own type tags?
 - A: **recommend the accessor-table design above** — the accessor IS the type knowledge (no
   per-object type tags), reusing D2 sentinels for `Any` null/Bool boxes; fat-pairs appear only if
@@ -816,6 +834,42 @@ with location; multi-catch order respected.
   mirrors it in `library/cxx/hexa.c`). Box structs (`AnyInt_`/`AnyFloat_`/`AnyObject_`/
   `FatPair_`) carry it too. Remaining: the sweep-side `link` field + roots.
 - [ ] F11.2 Route `HEXA_NEW`, closure/env allocs, `String`/`Array`/`Map`/interned `BigInt` through it.
+- LANDED Nov 2026 (**pad + intrusive list + size groups** — the D6 shape, without the
+  intrusive link ever touching an instance layout): `HEXA_NEW` allocates
+  `group*16 + HEXA_PAD` bytes and returns `block + HEXA_PAD`; the 16-byte pad
+  (`{next_, group_}`) precedes the object, so `{vtable, rc_, fields…}` keeps its
+  offsets and the host TU's layout mirrors are unaffected. `hexaCountedNewAt` pushes
+  the block onto its 16-byte size group's in-use list (`hexaGroups_[N]`), so the
+  registry IS the pad — no side array, no doubling/copy path, no swap-remove (order is
+  preserved, so the scan stays sequential) and no per-object bookkeeping an emitter
+  could desynchronise. `hexaReclaimGroup_` reclaims ONE group in O(group) and moves
+  `rc == 0` blocks to the group's unused list (**recycled**, not returned to the CRT —
+  no malloc/free per object); the last group (payload > 1024 B) is never recycled and
+  frees to the heap. Triggers: group-dry (alloc path, globally rate-limited + a
+  ~25 %-growth back-off per group — without the back-off a large fully-live group
+  turned boot 6 s → 9 s) and a periodic full pass every 65536 births (leak-debug aid,
+  `hexaSweep`). **The block is allocated at the GROUP's capacity, not at the request**:
+  `HeapAlloc` only guarantees the requested size, so a block sized `z` and later popped
+  for a larger request in the same class overflows the memset → measured
+  `STATUS_HEAP_CORRUPTION` (0xC0000374) at boot. `String` victims are still retired
+  (unlinked, block neither freed nor recycled — its bytes stay quoted by the intern
+  bucket), so the missing-retain family below still blocks full string frees.
+- LANDED Nov 2026 (**tag → reflect is O(1)**): `hexaReflectOf_(tag)` is an
+  open-addressed table (4096 slots) built once from the static tag list, replacing the
+  ~960-row `if (tag_ == &X__$)` chain that `Any_dynGet_` / `Any_dynSet_` /
+  `Any_toBool_` / `Any_indexGet/Set` / `Any_delete_` **and every sweep victim** paid
+  per call. `HexaHasReflect_` is now a one-line wrapper over it (it exists only for the
+  host's crash triage and for the struct-vs-reflect discriminations that must degrade
+  to a null read). `hexaDestroyTable_` / `HexaDestroyLookup_` are retired: every
+  registered shape carries its `destroy_` in the reflect head, and only `HEXA_NEW`
+  births reach the sweeper, so the 65-row fallback was unreachable. The
+  `v >= -65535 && v <= 65535` "immediate range" family is deleted from the sweep,
+  the census, the hist dump and the six `Any_*` helpers — `Any` has **no** in-band
+  immediates (`Any_boxInt_`/`Any_boxFloat_` return static `hexaIntCache_`/
+  `hexaFltCache_` boxes with `rc_ = 0`), so the test only ever matched `nullptr`, i.e.
+  it was a two-compare nullcheck in disguise on the hottest path in the TU. With the
+  pad, `FatPair_`'s env test is a plain `!= nullptr` too.
+
 - LANDED Dec 2026 (sweep v1, side-table): `hexaSweep()` emitted post-Types (after
   `AnyObject_`), driven from Hexa `timerPump()` (first pump + every 600th, next to the
   census). Swap-remove over a `hexaLiveList_` side table (no intrusive link — the host
@@ -941,6 +995,24 @@ with location; multi-catch order respected.
 
 ## Phase 1 port deviations (Perfide `--target native`)
 
+- Typed-array bridge (`genC` `printArrayAnyBridge`): `x is Array<Any>` is a single
+  vtable compare against `Array_$Any__$`, but every `Array<T>` instantiation has its
+  OWN tag — so `[String]`/`[Int]`/`[Foo]` payloads answered false to it, and
+  `Array.isArray` / `JSON.stringify` (both written on that check in `library/c/`)
+  mishandled them (`JSON.stringify(['a','b'])` printed `{}`, the object-bag
+  fallback seeing zero keys; Perfide's `chats.json`, written as
+  `JSON.stringify(ids)` with `ids: [String]`, was wiped on every native boot).
+  The bridge emits `hexaArrayCtorTags_` (every emitted `Array<T>` name, collected
+  at the class loop) plus `hexaAnyIsArray_` / `hexaAnyArrayCount_` /
+  `hexaAnyArrayGet_`, which read elements through the class's OWN reflected
+  `index_count_` / `index_get_` thunks (already emitted, and already boxing each
+  element per its real `T`). `is`-lowering itself is NOT changed: mapping it to
+  the bridge would make `v as!Array<Any>` reinterpret non-pointer element slots.
+  `hiddenIndexGet_` thunks no longer bail when the element converter hoists a
+  temp (nullable scalar shells — `Array<Int>.get` returns `int32_t$`), so
+  `JSON.stringify([3,4])` is `[3,4]` instead of `[null,null]`; those hoisted
+  statements print as the thunk's body prologue.
+
 - Closure capture-lifting lives in `source/compiler/normalizing/closures.hexa` (`ClosureLifter`,
   post-normalize pass like `ArcInserter`, genC unaware) — Phase 1 env is a **global per closure
   site** (two live closures at one site share it); D1 per-instance envs (heap helper objects +
@@ -1002,17 +1074,37 @@ with location; multi-catch order respected.
 - Inline structural types (`interface { … }`, `Type.Struct`) mint real C structs (`Struct_N_`)
   per distinct shape (precursor of the F10 accessor tables).
 - D-interfaces (TypeScript-like): `interface` is compile-time only, erased at
-  runtime. A structural annotation satisfied by a concrete class keeps the
-  concrete C shape (no `Array<Struct>*` reinterpret — `Struct.name` would read
-  the vtable, `Struct.fn` a `String*` as code). Current status: structs still
-  emit (object-literal construction needs them); `Array<Concrete>` assigned to
-  `Array<Iface>` emits an unsound `(Array<Struct>*)(Array<Concrete>*)` cast via
-  `printTypeConverter` fallback (DEP execute in `Array sort`). Phase-1 rule is
-  Hexa-first avoidance (inferred/concrete element types, e.g. `let entries =
-  await readdir` gives `[FsDirentInfo]` native / `[Any]` js). Full erasure
-  (typer narrowing `let x:Iface=concrete` to concrete + element-wise
-  adaptation or rejection for fn boundaries) is queued; `Any` sources stay
-  dynamic (F10) and never erase.
+  runtime. **LANDED Nov 2026 — named interfaces erase to `Any` in the C shape**
+  (`genC.stringifyType`: `Class`/`ClassInstance` with `ClassKind.Interface` →
+  `Any_*`, and `Nullable` of one stays `Any_*`). The typer and the Nice IR keep
+  the exact interface type, so a future TypeScript target still sees the
+  interface; only the emitted slot erases.
+  - **Construction is not erased**: an object literal whose expected type is an
+    interface mints a **headered mini-class named after the interface**
+    (`printInterfaceObject`: `HEXA_NEW` + hidden vtable + `rc_ = 1` + typed
+    named field stores) and flows through `Any` as a pointer. It therefore
+    answers `dyn_get`/`dyn_set`/`call_` through its own hidden ops.
+  - Member access on an interface value is one hidden-vtable call
+    (`printIfaceFieldOn`/`printIfaceAssign`/`printIfaceIncDec` →
+    `Any_dynGet_`/`Any_dynSet_`); the old bag-vs-struct discrimination ternary
+    (2191 emitted sites per TU) is gone, and with it 2246 of the 2275
+    `HexaHasReflect_` call sites.
+  - Container type arguments follow: `Map<String, BlinkState>` mangles to
+    `Map_$String_$Any_` (an instantiation that already existed), so the
+    duplicate `Map_$*_$Struct_N_` twins and their `sort$call_`/`dynfat`
+    pull-ins disappear.
+  - `x is I` on an interface target is a **compile-time** answer: the typer
+    proves shape compatibility (and must reject `Any` on the lhs as
+    undecidable), the backend emits the constant.
+  - **Anonymous `interface { … }` (`Type.Struct`) is NOT erased yet** — it
+    still mints a headerless `Struct_N_`, which is why `Any_toStruct_*`, the
+    `HexaHasReflect_` validity hash (`hexaReflectOf_`) and the `@struct`
+    pointer-boxing rule (§4.2) are all still blocked on it. Erasing the type
+    alone was tried and produced 100+ C2039/C2660: the struct-literal printers
+    query the *declared C struct*. The prerequisite is a **headered per-shape
+    mint** (synthesize one `NiceClass` per inline shape in a reflect pass, then
+    `Type.Struct` disappears from codegen and the rest become deletions).
+  - `Any` sources stay dynamic (F10) and never erase.
 - Container indexing lowers to `get_`/`set_` calls for classes with a `get` method (Array, Map);
   raw `expr[i]` remains for pointer-shaped storage (`ArrayPointer` and friends).
 - Assignments/returns/declarations force an explicit C cast around converted values
@@ -1179,11 +1271,43 @@ with location; multi-catch order respected.
   own 72-byte struct, no SDK headers) + live-string census (`strLive`/
   `strBytes`/`strMax`/`strBig`). Host watchdog mirrors the exit numbers
   (main-hexa.cpp only).
-- Reflection ABI is 14 slots / 112 bytes (Nov 2026): `destroy/toBool/toString/
-  className/dyn_get/dyn_set/has/delete/keyAt/keyCount/index_get/index_set/
-  index_count/reflect`; `reflect` stays last so `HexaReflectOp_` `code_`s
-  (1-9 dyn/has/key, 10-12 index) extend without a layout change. Host mirrors
-  (`main-hexa.cpp Perfide_ReflectTag_`) must use the same slot count.
+- Reflection ABI is **17 slots / 136 bytes** (updated Nov 2026; was 16/128, 14/112):
+  `destroy/toBool/toString/className/dyn_get/dyn_set/has/delete/keyAt/keyCount/
+  index_get/index_set/index_count/reflect/call_/callByName_/fields_`.
+  - `reflect` stays in place so `HexaReflectOp_` `code_`s (1-9 dyn/has/key,
+    10-12 index) extend without a layout change.
+  - **`fields_` must stay last** — it is the delta-encoded refcountable-member
+    offset table the sweeper reads directly (`HexaReflectFor_(tag)->fields_`,
+    never null: `hexaFieldsEmpty_` for shapes with no counted fields).
+  - **`call_`** is the invoke-VALUE slot: `Any_* (*)(void* self, int32_t argc,
+    Any_* argv[])` — Hexa-rest order `(count, ptr)`, the same order every fat
+    thunk (`closure$N$call_`, `dynfat$N_`, `argvapply$N_`) uses. `FatPair_`
+    forwards to the argv thunk it was boxed with; everything else points at
+    the shared `Hexa_CallNotCallable_` (answers the null sentinel), so a
+    dynamic call of a stored value is ONE vtable dispatch with no
+    `Any_isFatPair_` type test.
+  - **`callByName_`** is the invoke-MEMBER slot: `Any_* (*)(void* self,
+    String_* name, int32_t argc, Any_* argv[])`. `recv.name(args)` on a
+    dynamic receiver resolves the name inside the payload — a class compares
+    against its own declared methods (decl order, interned-pointer compares,
+    parent-chained) and calls `Hexa_CallMethodByName_`, which supplies the
+    receiver to that method's existing `$call_` thunk through a STACK
+    `FatPair_` (nothing allocated, nothing retained); a bag (`AnyObject_`)
+    scans its entries and forwards to the boxed pair's own thunk
+    (`h.drawRect(…)`); every other shape answers `Hexa_CallByNameNotCallable_`
+    (the null sentinel). Before this slot, `recv.name(…)` had to read the
+    member first (`Any_dynGet_`), which minted a heap `FatPair_` + a receiver
+    retain per call and released both immediately. Perfide meters: 2190
+    by-name dispatch sites, legacy `AnyValue_` proxy sites **1261 → 208**.
+  - Host mirrors (`main-hexa.cpp Perfide_ReflectTag_`) must use the same slot
+    count — it is `sizeof(void*) * 17` now.
+  - Emission coverage matters: besides the class loop there are separate
+    initializers for `FatPair_`, `AnyObject_`, `AnyInt_`, `AnyFloat_`, the two
+    bool singletons and the `HexaNone_` null sentinel. The null sentinel's
+    public half is a slot array (`HexaNone_vt$_[17 + 64]`, `HexaNone__$` at
+    index 17, stub fill from index 16 — one word before the tag, so the tag
+    word and every public slot are covered without clobbering a real ABI slot)
+    — a stale index there AV-writes past the array at boot.
 - Inheriting classes get their own `X_vt` (hidden chain + own public slots):
   the emitter used to keep the vt struct inside the "no parent" branch, which
   left subclasses with an unclosed `hiddenKeyCount_` and no `X__$` tag.
