@@ -323,14 +323,16 @@ class ArcInserter {
 							// prologues + return +1s. Pure-expression recursion
 							// is mutation-free; only nested bodies insert.
 							if expr != null { this.processExpression(expr) }
+							let guardType = this.guardTypeOf(dataType, expr)
 
 							// `@weak` local: borrowed, non-owning — the declaration
 							// takes no share, so there is no guard to release.
 							if this.takeWeakLocal(els[i], name) {
 								arcWeakLocals++
-							} else if expr != null and this.needsRefRetain(dataType) { // If initialized ARC local
-								let obj = Expression.Ident(name, dataType) // Object to ref count
-								if this.isFreshOwned(expr) {
+							} else if expr != null and guardType != null and this.needsRefRetain(guardType) { // If initialized ARC local
+								let obj = Expression.Ident(name, guardType) // Object to ref count
+
+								if this.isOwnedReadOrFresh(expr) {
 									els.spliceAndInsert(i + 1, 0, Statement.DeferRefDec([obj])) // Transfer: +1 already, guard release only
 									arcTransferredInits++
 									i += 1
@@ -342,14 +344,15 @@ class ArcInserter {
 							}
 						case Var(name, expr, dataType): // Similar for Var, but if reassigned, handled separately
 							if expr != null { this.processExpression(expr) }
+							let guardType = this.guardTypeOf(dataType, expr)
 
 							// `@weak` local: same as the `Const` arm above.
 							if this.takeWeakLocal(els[i], name) {
 								arcWeakLocals++
-							} else if expr != null and this.needsRefRetain(dataType) {
-								let obj = Expression.Ident(name, dataType)
+							} else if expr != null and guardType != null and this.needsRefRetain(guardType) {
+								let obj = Expression.Ident(name, guardType)
 
-								if this.isFreshOwned(expr) {
+								if this.isOwnedReadOrFresh(expr) {
 									els.spliceAndInsert(i + 1, 0, Statement.DeferRefDec([obj])) // Transfer: +1 already, guard release only
 									arcTransferredInits++
 									i += 1
@@ -1339,8 +1342,121 @@ class ArcInserter {
 	/// arm returns true for lvalue shapes today, so an lvalue right side
 	/// always takes the retaining path (retaining there only leaks, skipping
 	/// would free live once the sweep lands).
+	fun isUnnamedType(t: Type): Bool {
+		if t == null { return true }
+
+		switch t {
+			case ClassInstance(c, _):
+				return c.name == null
+			case Class(c):
+				return c.name == null
+			case Unknown(_):
+				return true
+			case UnknownNullable(_):
+				return true
+			case Nullable(inner):
+				return this.isUnnamedType(inner)
+			case _:
+				return false
+		}
+	}
+
+	fun isObjectLiteralExpr(e: Expression): Bool {
+		switch e {
+			case Object(_, _, _):
+				return true
+			case Parenthesis(inner):
+				return this.isObjectLiteralExpr(inner)
+			case _:
+				return false
+		}
+	}
+
+	fun guardTypeOf(dataType: Type, expr: Expression): Type? {
+		if dataType != null and this.needsRefRetain(dataType) { return dataType }
+
+		if expr == null { return dataType }
+
+		if this.isAnyObjectMint(expr) { return this.typer.typeAny }
+		return dataType
+	}
+
+	fun isAnyObjectMint(e: Expression): Bool {
+		switch e {
+			case Call(callee, _, _, _, _):
+				switch callee {
+					case Ident(name, _):
+						if name == 'Any_objectNew_' and niceProject.native.get(callee) == true { return true }
+					case _:
+						return false
+				}
+				return false
+			case Parenthesis(inner):
+				return this.isAnyObjectMint(inner)
+			case _:
+				return false
+		}
+	}
+
 	fun isFreshOwned(e: Expression): Bool {
 		return this.isOwnedInit(e) and not this.isLvalueExpr(e)
+	}
+
+	fun isOwnedBorrowedRead(e: Expression): Bool {
+		switch e {
+			case Index(base, _, _):
+				let bt = this.niceTypeOf(base) ?? this.getType(base)
+
+				if bt == null {
+					return false
+				}
+
+				switch Type.unwrapNullable(bt) {
+					case ClassInstance(c, _):
+						if c.name != 'Array' and c.name != 'Map' {
+							return false
+						}
+						return c.fields.get('get') == ClassTypeField.Method
+					case _:
+						return false
+				}
+			case Dot(base, _, _):
+				let bt = this.niceTypeOf(base) ?? this.getType(base)
+				return this.isAnyPrintedShape(bt)
+			case Elvis(a, b):
+				let ea = a as!Expression
+				return this.isOwnedReadOrFresh(ea) and this.isOwnedReadOrFresh(eb)
+			case Parenthesis(inner):
+				return this.isOwnedBorrowedRead(inner)
+			case _:
+				return false
+		}
+	}
+
+	fun isOwnedReadOrFresh(e: Expression): Bool {
+		return this.isFreshOwned(e) or this.isOwnedBorrowedRead(e)
+	}
+
+	fun isAnyPrintedShape(t: Type?): Bool {
+		if t == null {
+			return false
+		}
+
+		if t == this.typer.typeAny {
+			return true
+		}
+
+		switch Type.unwrapNullable(t) {
+			case ClassInstance(c, _):
+				return c.name == null
+			case Unknown(inner):
+				if inner.value == null {
+					return true
+				}
+				return this.isAnyPrintedShape(inner.value)
+			case _:
+				return false
+		}
 	}
 
 	fun isGuardedBagLiteral(e: Expression): Bool {
