@@ -59,8 +59,36 @@ fun nativeExeDir(): String {
 
 class Path {
 	static let sep: String = '\\'
+	static fun isNormalPath(p: String): Bool {
+		if p.length == 0 { return false }
+
+		if p.indexOf('/') >= 0 { return false }
+
+		if p.indexOf('\\\\') >= 0 { return false }
+
+		if p.indexOf('\\.') >= 0 { return false }
+
+		if p.charCodeAt(p.length - 1) == 92 { return p.length == 1 or p.length == 3 }
+		return true
+	}
+	static fun isCleanTail(rest: String): Bool {
+		if rest.length == 0 { return false }
+
+		if rest.charCodeAt(0) == 46 { return false } // leading '.' / '..' / '.x'
+		if rest.charCodeAt(rest.length - 1) == 92 { return false } // trailing sep
+		if rest.indexOf('/') >= 0 { return false }
+
+		if rest.indexOf('\\\\') >= 0 { return false }
+
+		if rest.indexOf('..') >= 0 { return false }
+
+		if rest.indexOf('\\.') >= 0 { return false }
+		return true
+	}
 	// Collapse `.`/`..`, duplicate seps; keeps drive/UNC/root; '' → '.'
 	static fun normalize(path: String): String {
+		if isNormalPath(path) { return path }
+
 		if path.length == 0 { return '.' }
 		let flat = path.replaceAll('/', '\\')
 		// Root: UNC \\srv\share | drive X:\\ / X: | rooted \\ | none
@@ -192,35 +220,101 @@ class Path {
 		if isAbsolute(path) { return normalize(path) }
 		return normalize(nativeCwd() + '\\' + path)
 	}
-	static fun relative(from: String, to: String): String {
-		let a = resolve(from)
-		let b = resolve(to)
-		let aa = a.split('\\')
-		let bb = b.split('\\')
+	static fun dotdot(depth: Int): String {
+		if depth <= 0 { return '' }
+		var out [String] = []
 		var i = 0
 
-		while i < aa.length and i < bb.length {
-			if aa[i].toLowerCase() != bb[i].toLowerCase() { break }
-			i++
-		}
-
-		if i == 0 { return b }
-		var out [String] = []
-		var k = i
-
-		while k < aa.length {
-			out.push('..')
-			k++
-		}
-		k = i
-
-		while k < bb.length {
-			out.push(bb[k])
-			k++
-		}
-
-		if out.length == 0 { return '' }
+		while i < depth { out.push('..') i = i + 1 }
 		return out.join('\\')
+	}
+	static fun tailSegments(rest: String): Int {
+		var n = 1
+		var k = 0
+
+		while k < rest.length {
+			if rest.charCodeAt(k) == 92 { n = n + 1 }
+			k = k + 1
+		}
+		return n
+	}
+	static fun relativeWalk(a: String, b: String): String {
+		var lim = a.length
+
+		if b.length < lim { lim = b.length }
+		var i = 0
+		var m = 0
+		var matched = false
+		var exhausted = false
+
+		while i < lim and not exhausted {
+			var ea = a.indexOf('\\', i)
+
+			if ea < 0 { ea = a.length }
+			var eb = b.indexOf('\\', i)
+
+			if eb < 0 { eb = b.length }
+			let len = ea - i
+
+			if len != eb - i { break }
+			var k = 0
+			var same = true
+
+			while k < len {
+				let ca = a.charCodeAt(i + k)
+				let cb = b.charCodeAt(i + k)
+
+				if ca != cb {
+					if ca == null or cb == null { same = false break }
+					var la = ca !
+					var lb = cb !
+					if la >= 65 and la <= 90 { la = la + 32 }
+
+					if lb >= 65 and lb <= 90 { lb = lb + 32 }
+
+					if la != lb { same = false break }
+				}
+				k = k + 1
+			}
+
+			if not same { break }
+			m = ea
+			matched = true
+
+			if ea >= a.length or eb >= b.length { exhausted = true }
+			else { i = ea + 1 }
+		}
+
+		if not matched { return b }
+		var restA = ''
+
+		if m + 1 < a.length { restA = a.substring(m + 1) }
+		var restB = ''
+
+		if m + 1 < b.length { restB = b.substring(m + 1) }
+
+		if restA.length == 0 { return restB }
+		let ups = dotdot(tailSegments(restA))
+
+		if restB.length == 0 { return ups }
+		return ups + '\\' + restB
+	}
+
+	static fun relative(from: String, to: String): String {
+		if isAbsolute(from) and isAbsolute(to) {
+			if from == to { return '' }
+			if to.length > from.length + 1 and to.charCodeAt(from.length) == 92 and to.startsWith(from) {
+				let rest = to.substring(from.length + 1)
+
+				if isCleanTail(rest) { return rest }
+			}
+			if from.length > to.length + 1 and from.charCodeAt(to.length) == 92 and from.startsWith(to) {
+				let rest = from.substring(to.length + 1)
+
+				if isCleanTail(rest) { return dotdot(tailSegments(rest)) }
+			}
+		}
+		return relativeWalk(resolve(from), resolve(to))
 	}
 	static fun parse(path: String): ParsedPath {
 		let p = ParsedPath()
