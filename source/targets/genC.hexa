@@ -124,6 +124,8 @@ class GenCxx {
 	/// context (Var/Assign/Return/args) with no Call-site duplication.
 	var voidFuncs: [String : Bool] = [:]
 	var voidFuncsBuilt Bool = false
+	var asyncFuncs: [String : Bool] = [:]
+	var asyncFuncsBuilt Bool = false
 	/// True when the declared C return is `void`
 	fun isVoidReturnType(funcType: Type): Bool { switch funcType {
 			case Function(_, returns):
@@ -318,6 +320,64 @@ class GenCxx {
 	/// Forward declarations for the minted inline structures (`forward` is
 	/// local to `stringify` and flushes these before assembly)
 	let structDefsForward: [String] = []
+
+	fun buildAsyncFuncs() {
+		if asyncFuncsBuilt {
+			return
+		}
+		asyncFuncsBuilt = true
+		for g in project.globalFuncs { switch g {
+				case Function(gname, _, _, _, _, _, gasync):
+					if gasync {
+						asyncFuncs.set(gname, true)
+					}
+				case _:
+			} }
+
+		for c in project.classes {
+			if c.template {
+				continue
+			}
+
+			for m in c.methods { switch m {
+					case Function(mname, _, _, _, _, _, masync):
+						if masync {
+							asyncFuncs.set(mname, true)
+							asyncFuncs.set(c.name + '_$' + mname, true)
+						}
+					case _:
+				} }
+
+			for m in c.staticMethods { switch m {
+					case Function(mname, _, _, _, _, _, masync):
+						if masync {
+							asyncFuncs.set(mname, true)
+							asyncFuncs.set(c.name + '_$' + mname, true)
+						}
+					case _:
+				} }
+		}
+	}
+
+	fun isAsyncCall(e: Expression): Bool {
+		buildAsyncFuncs()
+
+		switch e {
+			case Parenthesis(inner):
+				return isAsyncCall(inner)
+			case Call(callee, _, _, _, _):
+				switch callee {
+					case Ident(name, _):
+						return asyncFuncs.get(name) == true
+					case Dot(_, name, _):
+						return asyncFuncs.get(name) == true
+					case _:
+						return false
+				}
+			case _:
+				return false
+		}
+	}
 	let forwardFunctions: [String] = []
 	let typedefFunctions: [String] = []
 	let globalVariables: [String] = []
@@ -4311,7 +4371,7 @@ class GenCxx {
 		let rT = stringifyType(valueType(base))
 		let iht = tempId++
 		let itmp = '_$ib' + iht
-		metaBlock.push(rT + ' ' + itmp + ' = ' + printExpression(base))
+		metaBlock.push(rT + ' ' + itmp + ' = ' + indexReceiver(base))
 		return printIfaceFieldOn(itmp, name, memberT)
 	}
 
@@ -6255,7 +6315,7 @@ class GenCxx {
 		// dozens of times per second inside ordinary allocation — that is a
 		// multi-second stall, not a saving.
 		var r = '// F11 live-object census (walks the intrusive in-use pads; D6)' + nl
-		r += 'static void hexaSweepCensus(void) ' + lb + ' size_t live_ = hexaLiveNum_; size_t zero_ = (size_t)0; size_t null_ = (size_t)0; size_t stringLive_ = (size_t)0; size_t stringBytes_ = (size_t)0; for (size_t gi_ = (size_t)0; gi_ < HEXA_GROUP_COUNT; gi_++) ' + lb + ' for (struct HexaPad_* d_ = hexaGroups_[gi_].inUse_; d_ != nullptr; d_ = d_->next_) ' + lb + ' void* p_ = (void*)((char*)d_ + HEXA_PAD); const void* tag_ = ((const void**)(p_))[0]; if (tag_ == nullptr) ' + lb + ' null_++; continue; ' + rb + ' if (tag_ == (const void*)(&String__$)) ' + lb + ' stringLive_++; stringBytes_ += (size_t)(((String_*)(p_))->bytesLength_); ' + rb + ' if (((const struct HexaHeader_*)(p_))->rc_ == (int32_t)0) zero_++; ' + rb + ' ' + rb + ' FILE* f_ = fopen("sweep-census.log", "a"); if (f_ != nullptr) ' + lb + ' fprintf(f_, "sweep-census live=%llu zero=%llu nullTag=%llu stringLive=%llu stringBytes=%llu", (unsigned long long)live_, (unsigned long long)zero_, (unsigned long long)null_, (unsigned long long)stringLive_, (unsigned long long)stringBytes_); fputc(10, f_); fclose(f_); ' + rb + rb + nl
+		r += 'static void hexaSweepCensus(void) ' + lb + ' size_t live_ = hexaLiveNum_; size_t zero_ = (size_t)0; size_t null_ = (size_t)0; size_t stringLive_ = (size_t)0; size_t stringBytes_ = (size_t)0; for (size_t gi_ = (size_t)0; gi_ < HEXA_GROUP_COUNT; gi_++) ' + lb + ' for (struct HexaPad_* d_ = hexaGroups_[gi_].inUse_; d_ != nullptr; d_ = d_->next_) ' + lb + ' void* p_ = hexaChunkBaseIn_(d_, gi_); const void* tag_ = ((const void**)(p_))[0]; if (tag_ == nullptr) ' + lb + ' null_++; continue; ' + rb + ' if (tag_ == (const void*)(&String__$)) ' + lb + ' stringLive_++; stringBytes_ += (size_t)(((String_*)(p_))->bytesLength_); ' + rb + ' if (((const struct HexaHeader_*)(p_))->rc_ == (int32_t)0) zero_++; ' + rb + ' ' + rb + ' FILE* f_ = fopen("sweep-census.log", "a"); if (f_ != nullptr) ' + lb + ' fprintf(f_, "sweep-census live=%llu zero=%llu nullTag=%llu stringLive=%llu stringBytes=%llu", (unsigned long long)live_, (unsigned long long)zero_, (unsigned long long)null_, (unsigned long long)stringLive_, (unsigned long long)stringBytes_); fputc(10, f_); fclose(f_); ' + rb + rb + nl
 		return r
 	}
 
@@ -6369,6 +6429,26 @@ class GenCxx {
 		// HEXA_SWEEP_VERBOSE=1.
 		r += 'static void hexaHistDump(void) ' + lb + ' hexaHistDumpImpl_(hexaTagName_); ' + rb + nl
 		r += 'static size_t hexaSweepFreed_ = (size_t)0;' + nl
+		r += 'static void hexaSiteDump(void) ' + lb + ' hexaSiteDumpImpl_(hexaTagName_); ' + rb + nl
+		var slotRows: [String] = []
+		var slotSeen: [String] = []
+
+		for n in arrayCtorTags {
+			if vtableClasses.indexOf(n) < 0 or slotSeen.indexOf(n) >= 0 { continue }
+			slotSeen.push(n)
+			slotRows.push(lb + ' (const void*)&' + n + '__$, sizeof(((struct ' + n + '_*)0)->data_[0]), (size_t)offsetof(struct ' + n + '_, length_), (size_t)offsetof(struct ' + n + '_, data_) ' + rb)
+		}
+		r += 'struct HexaArraySlotScan_ ' + lb + ' const void* tag_; size_t elem_; size_t lenOff_; size_t dataOff_; ' + rb + ';' + nl
+		r += 'static const struct HexaArraySlotScan_ hexaArraySlotScans_[] = ' + lb + ' ' + (slotRows.length == 0 ? 'nullptr, (size_t)0, (size_t)0, (size_t)0' : slotRows.join(', ')) + ' ' + rb + ';' + nl
+		r += 'static void hexaVisitEdges(void* o_, const void* tag_, void (*fn_)(void*)) ' + lb + nl
+		r += 'struct HexaReflect_* rf_ = HexaReflectFor_(tag_);' + nl
+		r += 'if (rf_ != nullptr && rf_->fields_ != nullptr) ' + lb + ' const uint8_t* fw_ = rf_->fields_; void* fc_ = o_; uint8_t fd_ = (uint8_t)0; while ((fd_ = *fw_++) != (uint8_t)0) ' + lb + ' fc_ = (void*)((char*)fc_ + (size_t)fd_); void* slot_ = *(void**)fc_; if (slot_ != nullptr) fn_(slot_); ' + rb + ' ' + rb + nl
+		r += 'if (tag_ == (const void*)(&AnyObject__$)) ' + lb + ' AnyObject_* b_ = (AnyObject_*)(o_); if (b_->entries_ != nullptr) ' + lb + ' for (int32_t j_ = (int32_t)0; j_ < b_->count_; j_++) ' + lb + ' if (b_->entries_[j_].k_ != nullptr) fn_((void*)(b_->entries_[j_].k_)); if (b_->entries_[j_].v_ != nullptr) fn_((void*)b_->entries_[j_].v_); ' + rb + ' ' + rb + ' ' + rb + nl
+		r += 'if (hexaTagIsArray_(tag_) != (uint8_t)0) ' + lb + ' for (size_t k_ = (size_t)0; k_ < sizeof(hexaArraySlotScans_)/sizeof(hexaArraySlotScans_[0]); k_++) ' + lb + ' if (hexaArraySlotScans_[k_].tag_ != tag_) continue; if (hexaArraySlotScans_[k_].elem_ != sizeof(void*)) break; int32_t len_ = *(int32_t*)((char*)o_ + hexaArraySlotScans_[k_].lenOff_); void** data_ = *(void***)((char*)o_ + hexaArraySlotScans_[k_].dataOff_); if (data_ == nullptr || len_ <= (int32_t)0) break; if (len_ > (int32_t)16777216) len_ = (int32_t)16777216; for (int32_t j_ = (int32_t)0; j_ < len_; j_++) ' + lb + ' void* slot_ = data_[j_]; if (slot_ != nullptr) fn_(slot_); ' + rb + ' break; ' + rb + ' ' + rb + nl
+		r += 'if (tag_ == (const void*)(&FatPair__$)) ' + lb + ' FatPair_* fp_ = (FatPair_*)(o_); if (fp_->env_ != nullptr) fn_((void*)fp_->env_); ' + rb + nl
+		r += rb + nl
+		r += 'static void hexaDescribeObject(void* o_, const void* tag_, char* out_, size_t cap_) ' + lb + ' out_[0] = 0; if (hexaTagIsArray_(tag_) == (uint8_t)0) return; for (size_t k_ = (size_t)0; k_ < sizeof(hexaArraySlotScans_)/sizeof(hexaArraySlotScans_[0]); k_++) ' + lb + ' if (hexaArraySlotScans_[k_].tag_ != tag_) continue; int32_t len_ = *(int32_t*)((char*)o_ + hexaArraySlotScans_[k_].lenOff_); int32_t capn_ = *(int32_t*)((char*)o_ + hexaArraySlotScans_[k_].lenOff_ + (size_t)4); if (hexaArraySlotScans_[k_].elem_ != sizeof(void*)) ' + lb + ' snprintf(out_, cap_, "len=%d cap=%d", (int)len_, (int)capn_); return; ' + rb + ' void** data_ = *(void***)((char*)o_ + hexaArraySlotScans_[k_].dataOff_); const char* first_ = "-"; if (data_ != nullptr && len_ > (int32_t)0 && data_[0] != nullptr) ' + lb + ' const void* ft_ = ((const void**)data_[0])[0]; if (ft_ != nullptr) ' + lb + ' const char* fn_ = hexaTagName_(ft_); if (fn_ != nullptr) first_ = fn_; ' + rb + ' ' + rb + ' snprintf(out_, cap_, "len=%d cap=%d first=%s", (int)len_, (int)capn_, first_); return; ' + rb + ' ' + rb + nl
+		r += 'static void hexaHolderScan(void) ' + lb + ' hexaHolderScanImpl_(hexaTagName_, hexaVisitEdges, hexaDescribeObject); ' + rb + nl
 		r += 'static size_t hexaStrLive_ = (size_t)0;' + nl
 		r += 'static size_t hexaStrBytes_ = (size_t)0;' + nl
 		r += 'static size_t hexaStrMax_ = (size_t)0;' + nl
@@ -6376,24 +6456,22 @@ class GenCxx {
 		r += 'static size_t hexaVictims_ = (size_t)0;' + nl
 		r += 'static FILE* hexaCensusFile_ = nullptr;' + nl
 		r += 'static FILE* hexaCensusHandle_(void) ' + lb + ' if (hexaCensusFile_ == nullptr) hexaCensusFile_ = fopen("sweep-census.log", "a"); return hexaCensusFile_; ' + rb + nl
-		r += 'static void hexaReclaimGroup_(struct HexaGroup_* g_) ' + lb + nl
-		r += 'struct HexaPad_* prev_ = nullptr;' + nl
-		r += 'struct HexaPad_* d_ = g_->inUse_;' + nl
+		r += 'static size_t hexaSweepGroup_(struct HexaGroup_* g_, uint8_t stats_) ' + lb + nl
+		r += 'size_t gidx_ = (size_t)(g_ - &hexaGroups_[0]); uint8_t pools_ = hexaGroupPools_(gidx_);' + nl
+		r += 'if (g_->done_ != (uint8_t)0 && g_->headAt_ == (void*)g_->inUse_) return (size_t)0;' + nl
+		r += 'struct HexaPad_* prev_ = g_->prev_; struct HexaPad_* d_ = g_->cur_;' + nl
+		r += 'if (d_ == nullptr) ' + lb + ' prev_ = nullptr; d_ = g_->inUse_; ' + rb + nl
+		r += 'struct HexaPad_* dead_ = nullptr; size_t freed_ = (size_t)0;' + nl
+		r += 'size_t cap_ = (g_->live_ >> 3) > HEXA_RECLAIM_MIN ? (g_->live_ >> 3) : HEXA_RECLAIM_MIN;' + nl
+		r += 'if (stats_ != (uint8_t)0) cap_ = (size_t)-1;' + nl
+		r += 'size_t scanned_ = (size_t)0;' + nl
 		r += 'hexaVictims_ = (size_t)0;' + nl
 		r += 'while (d_ != nullptr) ' + lb + nl
+		r += 'scanned_++;' + nl
 		r += 'struct HexaPad_* nd_ = d_->next_;' + nl
-		r += 'void* p_ = (void*)((char*)d_ + HEXA_PAD);' + nl
+		r += 'void* p_ = hexaChunkBaseIn_(d_, gidx_);' + nl
 		r += 'const void* tag_ = ((const void**)(p_))[0];' + nl
-		// D2 "interned globals are immortal", enforced operationally: `String`
-		// objects are RETIRED from the live set (never destroyed/freed) in
-		// every mode. Proof that freeing them is still unsound: with strings
-		// freed, the shared empty literal reaches `rc=-207` (under-counted
-		// shares — the missing-retain family in `String_$combine_` /
-		// `fromFloat` / `toLowerCase` / `jsonIndent` / `path.basename` guards)
-		// and later readers AV on the freed header. Cost: interned strings
-		// leak until the allocator can count shared ownership (tracked in
-		// docs/target-c.md F11).
-		r += 'if (tag_ == (const void*)(&String__$)) ' + lb + ' hexaStrLive_++; hexaStrBytes_ += (size_t)(((String_*)(p_))->bytesLength_); if ((size_t)(((String_*)(p_))->bytesLength_) > hexaStrMax_) hexaStrMax_ = (size_t)(((String_*)(p_))->bytesLength_); if ((size_t)(((String_*)(p_))->bytesLength_) >= (size_t)1048576) hexaStrBig_++; ' + rb + nl
+		r += 'if (stats_ != (uint8_t)0 && tag_ == (const void*)(&String__$)) ' + lb + ' hexaStrLive_++; hexaStrBytes_ += (size_t)(((String_*)(p_))->bytesLength_); if ((size_t)(((String_*)(p_))->bytesLength_) > hexaStrMax_) hexaStrMax_ = (size_t)(((String_*)(p_))->bytesLength_); if ((size_t)(((String_*)(p_))->bytesLength_) >= (size_t)1048576) hexaStrBig_++; ' + rb + nl
 		r += 'if (tag_ == nullptr) ' + lb + ' prev_ = d_; d_ = nd_; continue; ' + rb + nl
 		r += 'if (((const struct HexaHeader_*)(p_))->rc_ != (int32_t)0) ' + lb + ' prev_ = d_; d_ = nd_; continue; ' + rb + nl
 		r += 'if (hexaSweepMode_ == 4) ' + lb + ' prev_ = d_; d_ = nd_; continue; ' + rb + nl
@@ -6401,31 +6479,37 @@ class GenCxx {
 		r += 'if (hexaSweepMode_ == 2 && hexaTagIsArray_(tag_)) ' + lb + ' prev_ = d_; d_ = nd_; continue; ' + rb + nl
 		r += 'if (hexaSweepMode_ == 3) ' + lb + ' struct HexaReflect_* drf_ = HexaReflectFor_(tag_); if (drf_ != nullptr && drf_->destroy_ != nullptr) ' + lb + ' prev_ = d_; d_ = nd_; continue; ' + rb + ' ' + rb + nl
 		r += 'if (hexaVictims_ < 64) ' + lb + ' hexaVictims_++; if (hexaSweepVerbose_ != (uint8_t)0) ' + lb + ' struct HexaReflect_* vrf_ = HexaReflectFor_(tag_); FILE* vf_ = fopen("sweep-census.log", "a"); if (vf_ != nullptr) ' + lb + ' fprintf(vf_, "sweep-victim %s %p", (vrf_ != nullptr ? vrf_->className_() : hexaTagName_(tag_)), p_); if (tag_ == (const void*)(&String__$)) ' + lb + ' String_* s_ = (String_*)(p_); fprintf(vf_, " len=%d", (int)s_->length_); int32_t n_ = s_->length_ < (int32_t)12 ? s_->length_ : (int32_t)12; for (int32_t k_ = (int32_t)0; k_ < n_; k_++) fprintf(vf_, " %04x", (unsigned)(s_->bytes_[k_])); ' + rb + ' fputc(10, vf_); fclose(vf_); ' + rb + ' ' + rb + ' ' + rb + nl
+		r += 'if (prev_ != nullptr) prev_->next_ = nd_; else g_->inUse_ = nd_;' + nl
+		r += 'd_->next_ = dead_; dead_ = d_;' + nl
+		r += 'g_->live_--; hexaLiveNum_--;' + nl
+		r += 'freed_++;' + nl
+		r += 'd_ = nd_;' + nl
+		r += 'if (scanned_ >= cap_) break;' + nl
+		r += rb + nl
+		r += 'if (d_ == nullptr) ' + lb + ' g_->prev_ = nullptr; g_->cur_ = nullptr; g_->done_ = (uint8_t)1; g_->headAt_ = (void*)g_->inUse_; ' + rb + ' else ' + lb + ' g_->prev_ = prev_; g_->cur_ = d_; g_->done_ = (uint8_t)0; ' + rb + nl
+		r += 'while (dead_ != nullptr) ' + lb + nl
+		r += 'struct HexaPad_* v_ = dead_; dead_ = v_->next_;' + nl
+		r += 'void* p_ = hexaChunkBaseIn_(v_, gidx_); const void* tag_ = ((const void**)(p_))[0];' + nl
 		r += 'const uint8_t* fw_ = HexaReflectFor_(tag_)->fields_; void* fc_ = (void*)p_; uint8_t fd_ = (uint8_t)0;' + nl
 		r += 'while ((fd_ = *fw_++) != (uint8_t)0) ' + lb + ' fc_ = (void*)((char*)fc_ + (size_t)fd_); void* slot_ = *(void**)fc_; if (slot_ != nullptr) hexaUnref(slot_); ' + rb + nl
-		// D6 unlink (Batch-1 leak/corruption fix): a freed interned String must
-		// leave `stringBuckets_` BEFORE `HEXA_FREE` — string identity is the
-		// pointer, so a freed-but-linked bucket head corrupts every later
-		// intern (the victim-block `HEXA_ASSERT(inb_ == 0)` above stays as the
-		// tripwire proving the unlink ran: it checks pre-unlink state).
 		r += 'if (tag_ == (const void*)(&AnyObject__$)) ' + lb + ' AnyObject_* o_ = (AnyObject_*)(p_); if (o_->entries_ != nullptr) ' + lb + ' for (size_t j_ = (size_t)0; j_ < (size_t)o_->count_; j_++) ' + lb + ' if (o_->entries_[j_].k_ != nullptr) hexaUnref((void*)(o_->entries_[j_].k_)); if (o_->entries_[j_].v_ != nullptr) hexaUnref((void*)(o_->entries_[j_].v_)); ' + rb + ' HEXA_FREE(o_->entries_, 0); ' + rb + ' ' + rb + ' else if (tag_ == (const void*)(&FatPair__$)) ' + lb + ' FatPair_* fp_ = (FatPair_*)(p_); if (fp_->env_ != nullptr) hexaUnref(fp_->env_); ' + rb + ' else ' + lb + ' struct HexaReflect_* rf_ = HexaReflectFor_(tag_); if (rf_ != nullptr && rf_->destroy_ != nullptr) rf_->destroy_(p_); ' + rb + nl
-		r += 'if (prev_ != nullptr) prev_->next_ = nd_; else g_->inUse_ = nd_;' + nl
-		r += 'g_->live_--; hexaLiveNum_--;' + nl
-		r += 'if (hexaGroupPools_(d_->group_) != (uint8_t)0) ' + lb + ' d_->next_ = g_->unused_; g_->unused_ = d_; ' + rb + ' else ' + lb + ' hexaPlatformRawFree(d_); ' + rb + nl
-		r += 'hexaSweepFreed_++;' + nl
-		r += 'd_ = nd_;' + nl
+		r += 'if (pools_ != (uint8_t)0) ' + lb + ' v_->next_ = g_->unused_; g_->unused_ = v_; ' + rb + ' else ' + lb + ' hexaPlatformRawFree(p_); ' + rb + nl
 		r += rb + nl
+		r += 'return freed_;' + nl
 		r += rb + nl
 		r += 'static void hexaSweep(void) ' + lb + nl
 		r += 'if (hexaSweeping_ != (uint8_t)0) return;' + nl
 		r += 'hexaSweeping_ = (uint8_t)1;' + nl
 		r += 'hexaSweepLatch_();' + nl
 		r += 'if (hexaSweepMode_ == 5) ' + lb + ' hexaSweeping_ = (uint8_t)0; return; ' + rb + nl
-		r += 'hexaSweepFreed_ = (size_t)0; hexaStrLive_ = (size_t)0; hexaStrBytes_ = (size_t)0; hexaStrMax_ = (size_t)0; hexaStrBig_ = (size_t)0;' + nl
-		r += 'for (size_t gi_ = (size_t)0; gi_ < HEXA_GROUP_COUNT; gi_++) hexaReclaimGroup_(&hexaGroups_[gi_]);' + nl
+		r += 'hexaStrLive_ = (size_t)0; hexaStrBytes_ = (size_t)0; hexaStrMax_ = (size_t)0; hexaStrBig_ = (size_t)0;' + nl
+		r += 'size_t freed_ = (size_t)0; for (int round_ = 0; round_ < 8; round_++) ' + lb + ' hexaStrLive_ = (size_t)0; hexaStrBytes_ = (size_t)0; hexaStrMax_ = (size_t)0; hexaStrBig_ = (size_t)0; size_t roundFreed_ = (size_t)0; for (size_t gi_ = (size_t)0; gi_ < HEXA_GROUP_COUNT; gi_++) ' + lb + ' struct HexaGroup_* g_ = &hexaGroups_[gi_]; g_->prev_ = nullptr; g_->cur_ = nullptr; g_->done_ = (uint8_t)0; roundFreed_ += hexaSweepGroup_(g_, (uint8_t)1); ' + rb + ' freed_ += roundFreed_; if (roundFreed_ == (size_t)0) break; ' + rb + nl
+		r += 'unsigned long long reclaims_ = (unsigned long long)hexaGroupReclaims_; hexaGroupReclaims_ = (size_t)0;' + nl
 		r += 'FILE* f_ = hexaCensusHandle_();' + nl
-		r += 'if (f_ != nullptr) ' + lb + ' struct HexaMemCounters_ mc_; mc_.cb_ = (unsigned long)sizeof(struct HexaMemCounters_); unsigned long long rssMB_ = (unsigned long long)0; unsigned long long comMB_ = (unsigned long long)0; if (K32GetProcessMemoryInfo(GetCurrentProcess(), (void*)&mc_, (unsigned long)sizeof(struct HexaMemCounters_))) ' + lb + ' rssMB_ = mc_.ws_ / ((unsigned long long)1048576); comMB_ = mc_.pagefile_ / ((unsigned long long)1048576); ' + rb + ' unsigned long long reused_ = (unsigned long long)0; unsigned long long groups_ = (unsigned long long)0; for (size_t gi_ = (size_t)0; gi_ < HEXA_GROUP_COUNT; gi_++) ' + lb + ' reused_ += (unsigned long long)hexaGroups_[gi_].reused_; if (hexaGroups_[gi_].live_ != (size_t)0) groups_++; ' + rb + ' fprintf(f_, "sweep mode=%d freed=%llu live=%llu rssMB=%llu committedMB=%llu strLive=%llu strBytes=%llu strMax=%llu strBig=%llu reused=%llu groups=%llu", hexaSweepMode_, (unsigned long long)hexaSweepFreed_, (unsigned long long)hexaLiveNum_, rssMB_, comMB_, (unsigned long long)hexaStrLive_, (unsigned long long)hexaStrBytes_, (unsigned long long)hexaStrMax_, (unsigned long long)hexaStrBig_, reused_, groups_); fputc(10, f_); fflush(f_); ' + rb + nl
+		r += 'if (f_ != nullptr) ' + lb + ' struct HexaMemCounters_ mc_; mc_.cb_ = (unsigned long)sizeof(struct HexaMemCounters_); unsigned long long rssMB_ = (unsigned long long)0; unsigned long long comMB_ = (unsigned long long)0; if (K32GetProcessMemoryInfo(GetCurrentProcess(), (void*)&mc_, (unsigned long)sizeof(struct HexaMemCounters_))) ' + lb + ' rssMB_ = mc_.ws_ / ((unsigned long long)1048576); comMB_ = mc_.pagefile_ / ((unsigned long long)1048576); ' + rb + ' unsigned long long reused_ = (unsigned long long)0; unsigned long long groups_ = (unsigned long long)0; for (size_t gi_ = (size_t)0; gi_ < HEXA_GROUP_COUNT; gi_++) ' + lb + ' reused_ += (unsigned long long)hexaGroups_[gi_].reused_; if (hexaGroups_[gi_].live_ != (size_t)0) groups_++; ' + rb + ' fprintf(f_, "sweep mode=%d freed=%llu live=%llu rssMB=%llu committedMB=%llu strLive=%llu strBytes=%llu strMax=%llu strBig=%llu reused=%llu groups=%llu reclaims=%llu", hexaSweepMode_, (unsigned long long)freed_, (unsigned long long)hexaLiveNum_, rssMB_, comMB_, (unsigned long long)hexaStrLive_, (unsigned long long)hexaStrBytes_, (unsigned long long)hexaStrMax_, (unsigned long long)hexaStrBig_, reused_, groups_, reclaims_); fputc(10, f_); fflush(f_); ' + rb + nl
 		r += 'hexaHistDump();' + nl
+		r += 'hexaSiteDump();' + nl
+		r += 'hexaHolderScan();' + nl
 		r += 'hexaFpDump_();' + nl
 		r += 'hexaSweeping_ = (uint8_t)0;' + nl
 		r += rb + nl
@@ -9889,6 +9973,58 @@ class GenCxx {
 		return tmp
 	}
 
+	fun dotReceiver(e: Expression): String {
+		let printed = printExpression(e)
+
+		if isAsyncCall(e) {
+			return printed
+		}
+		return mintGuardText(e, valueType(e), printed)
+	}
+
+	fun indexReceiver(e: Expression): String {
+		let printed = printExpression(e)
+
+		if noMetaHoist or not isOwnedIndexRead(e) {
+			return printed
+		}
+		let ct = stringifyType(valueType(e))
+
+		if not ct.endsWith('*') {
+			return printed
+		}
+		let tid = tempId++
+		let tmp = '_$ix' + tid
+		metaBlock.push(ct + ' ' + tmp + ' = ' + printed)
+		metaBlock.push('HexaDeferCountedDecPtr_ ' + tmp + 'g((void**)&(' + tmp + '))')
+		return tmp
+	}
+
+	fun isOwnedIndexRead(e: Expression): Bool {
+		switch e {
+			case Parenthesis(inner):
+				return isOwnedIndexRead(inner)
+			case Index(base, _, _):
+				let bt = valueType(base)
+
+				if bt == null {
+					return false
+				}
+
+				switch Type.unwrapNullable(bt) {
+					case ClassInstance(c, _):
+						if c.name != 'Array' and c.name != 'Map' {
+							return false
+						}
+						return c.fields.get('get') == ClassTypeField.Method
+					case _:
+						return false
+				}
+			case _:
+				return false
+		}
+	}
+
 	/// F10.2: heap-construct an `AnyObject_*` bag from an object literal into
 	/// an `Any`-shaped slot (see printObjectAs). Values convert to `Any`
 	/// (fat values box as pairs so closures survive dispatch); keys are the
@@ -10624,6 +10760,7 @@ class GenCxx {
 							// stub call well-formed for any of them
 							// TODO leaky!!
 							return anyDynGetStr(printExpression(expr), name)
+							return anyDynGetStr(indexReceiver(expr), name)
 						}
 
 						// NOTE instance members keep their STABLE `name_` C
@@ -10631,7 +10768,7 @@ class GenCxx {
 						// even for `@asIs`); the typer `fieldRenames` hit means
 						// nothing here — a bare rename would desync from the
 						// declaration (`Set.size` printed `->size` vs `size_`)
-						return printExpression(expr) + '->' + name + '_'
+						return indexReceiver(expr) + '->' + name + '_'
 					case _:
 						// Dynamic `Any` receivers route EVERY member access
 						// through the reflection stub (F10 replaces it) —
@@ -10640,12 +10777,12 @@ class GenCxx {
 						let dataType = getType(expr)
 
 						if isDynamic(dataType) {
-							return anyDynGetStr(printExpression(expr), name)
+							return anyDynGetStr(indexReceiver(expr), name)
 						}
 
 						// NOTE same as above: STABLE `name_` fields, no
 						// `fieldRenames` shortcut (see `Set.size` fix)
-						return printExpression(expr) + '->' + name + '_'
+						return indexReceiver(expr) + '->' + name + '_'
 				}
 
 				// TODO to keep local var caches, use something like block.push()
