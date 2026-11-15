@@ -172,13 +172,30 @@ int HEXA_MAIN(int, char **);
 struct HexaHeader_ { const void* _; int32_t rc_; };
 
 #define HEXA_PAD ((size_t)16)
-#define HEXA_GROUP_COUNT ((size_t)65)
-struct HexaPad_ { struct HexaPad_* next_; size_t group_; };
-struct HexaGroup_ { struct HexaPad_* inUse_; struct HexaPad_* unused_; size_t live_; size_t peak_; size_t nextTryAt_; size_t reused_; };
+#define HEXA_CHUNK_ALIGN ((size_t)8)
+#define HEXA_POOL_MAX ((size_t)1024)
+#define HEXA_CHUNKS_PER_BLOCK ((size_t)256)
+#define HEXA_RECLAIM_MIN ((size_t)256)
+#define HEXA_GROUP_COUNT ((HEXA_POOL_MAX / HEXA_CHUNK_ALIGN) + (size_t)2)
+
+struct HexaGroup_ {
+	struct HexaPad_* inUse_;    // newest at the head (push-on-birth)
+	struct HexaPad_* unused_;   // reclaimed chunks, popped by the next birth
+	void* bump_;                // next uncarved chunk inside the current block
+	size_t left_;               // chunks left in that block
+	size_t live_;               // chunks on `inUse_`
+	size_t peak_;
+	size_t reused_;             // births served from `unused_` (census)
+	size_t born_;               // births in this class (monotonic)
+	size_t scanAt_;             // next scan is allowed at this `born_` value
+	struct HexaPad_* prev_;     // scan cursor: predecessor of `cur_`
+	struct HexaPad_* cur_;      // scan cursor: first unvisited chunk
+	void* headAt_;              // `inUse_` when the last exhaustive scan ended
+	uint8_t done_;              // that scan reached the tail
+};
 static struct HexaGroup_ hexaGroups_[HEXA_GROUP_COUNT];
 static size_t hexaLiveNum_ = 0;
-static size_t hexaAllocSinceSweep_ = 0;
-static size_t hexaReclaimBudget_ = 0;
+static size_t hexaGroupReclaims_ = 0;
 static uint8_t hexaSweeping_ = (uint8_t)0;
 static int hexaSweepMode_ = -1;
 static uint8_t hexaSweepVerbose_ = (uint8_t)0;
@@ -191,11 +208,39 @@ static void hexaSweepLatch_(void) {
 	hexaSweepVerbose_ = (getenv("HEXA_SWEEP_VERBOSE") != nullptr) ? (uint8_t)1 : (uint8_t)0;
 }
 
+static int8_t hexaSiteOn_ = (int8_t)-1;
+#ifdef _WIN32
+// C linkage: kernel32 exports are undecorated (same rule as the heap imports).
+#ifdef __cplusplus
+extern "C" {
+#endif
+__declspec(dllimport) unsigned short RtlCaptureStackBackTrace(unsigned long skip, unsigned long frames, void** out, unsigned long* hash);
+#ifdef __cplusplus
+}
+#endif
+#endif
+static void* hexaSiteOf_(void) {
+#ifdef _WIN32
+	void* f_[4];
+	unsigned long h_ = 0;
+	unsigned short n_ = RtlCaptureStackBackTrace(2, 4, f_, &h_);
+	if (n_ >= (unsigned short)2 && f_[1] != nullptr) return f_[1];
+	if (n_ >= (unsigned short)1) return f_[0];
+	return nullptr;
+#else
+	return HEXA_RET_ADDR();
+#endif
+}
+static uint8_t hexaSiteLatch_(void) {
+	if (hexaSiteOn_ < 0) hexaSiteOn_ = (getenv("HEXA_SITE_HIST") != nullptr || getenv("HEXA_HOLDERS") != nullptr) ? 1 : 0;
+	return (uint8_t)hexaSiteOn_;
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 static void hexaSweep(void);
-static void hexaReclaimGroup_(struct HexaGroup_* g_);
+static size_t hexaSweepGroup_(struct HexaGroup_* g_, uint8_t stats_);
 #ifdef __cplusplus
 }
 #endif
@@ -234,27 +279,209 @@ static void hexaPlatformRawFree(void* p_) {
 	#endif
 }
 
-static struct HexaPad_* hexaPadOf_(void* p_) { return (struct HexaPad_*)((char*)(p_) - HEXA_PAD); }
-static void* hexaPadObject_(struct HexaPad_* d_) { return (void*)((char*)(d_) + HEXA_PAD); }
+static void* hexaChunkBase_(struct HexaPad_* d_) { return (void*)((char*)d_ + HEXA_PAD - d_->size_); }
 
-static size_t hexaGroupOf_(size_t z) {
-	size_t g_ = (z + HEXA_PAD - (size_t)1) / HEXA_PAD;
-	if (g_ == (size_t)0) g_ = (size_t)1;
-	if (g_ >= HEXA_GROUP_COUNT) g_ = HEXA_GROUP_COUNT - (size_t)1;
-	return g_;
-}
+#define HEXA_CHUNK_OF(z) ((((size_t)(z) + HEXA_PAD) + (HEXA_CHUNK_ALIGN - (size_t)1)) / HEXA_CHUNK_ALIGN * HEXA_CHUNK_ALIGN)
+#define HEXA_GROUP_OF(z) (((HEXA_CHUNK_OF(z)) <= HEXA_POOL_MAX) ? ((HEXA_CHUNK_OF(z)) / HEXA_CHUNK_ALIGN) : (HEXA_GROUP_COUNT - (size_t)1))
+
+static size_t hexaGroupChunk_(size_t g_) { return g_ * HEXA_CHUNK_ALIGN; }
 static uint8_t hexaGroupPools_(size_t g_) { return (uint8_t)(g_ < HEXA_GROUP_COUNT - (size_t)1); }
 
-static void* hexaRawNewAt(size_t z, int line);
-static void* hexaCountedNewAt(size_t z, int line);
-#define HEXA_RAW_NEW(z) hexaRawNewAt((size_t)(z), __LINE__)
-#define HEXA_NEW(z)     hexaCountedNewAt((size_t)(z), __LINE__)
+static void* hexaChunkBaseIn_(struct HexaPad_* d_, size_t g_) {
+	if (hexaGroupPools_(g_) != (uint8_t)0) return (void*)((char*)d_ + HEXA_PAD - hexaGroupChunk_(g_));
+	return (void*)((char*)d_ + HEXA_PAD - d_->size_);
+}
 
+static void* hexaRawNewAt(size_t z, int line);
+static void* hexaCountedNewAt(size_t gidx_, size_t z, int line);
+#define HEXA_RAW_NEW(z) hexaRawNewAt((size_t)(z), __LINE__)
+#define HEXA_NEW(z)     hexaCountedNewAt(HEXA_GROUP_OF(z), (size_t)(z), __LINE__)
+
+#ifdef __cplusplus
+extern "C"
+#endif
+size_t (*hexaSymName_)(char* out, size_t cap, void* addr) = nullptr;
 #if defined(_MSC_VER)
 	#include <intrin.h>
 	#define HEXA_RET_ADDR() (_ReturnAddress())
 #else
+	#define HEXA_RET_ADDR() ((void*)0)
 #endif
+
+typedef void (*HexaEdgeFn_)(void* child);
+static void* hexaHoldTgt_[8];
+static struct HexaPad_* hexaHoldPad_[8];
+static size_t hexaHoldTgtN_ = 0;
+static const void* hexaHolderCurTag_ = nullptr;
+static void* hexaHolderCurSite_ = nullptr;
+static void* hexaHolderCurObj_ = nullptr;
+static const void* hexaHolderTag_[512];
+static void* hexaHolderSite_[512];
+static size_t hexaHolderNum_[512];
+static void* hexaHolderObj_[512];
+static void* hexaHoldHit_[8];
+static void hexaHolderNote_(const void* tag, void* site) {
+	size_t h = (((size_t)tag >> 4) ^ ((size_t)site >> 3)) & (size_t)511;
+	size_t guard = (size_t)0;
+	while (hexaHolderNum_[h] != (size_t)0 && (hexaHolderTag_[h] != tag || hexaHolderSite_[h] != site)) { h = (h + 1) & (size_t)511; if (++guard >= (size_t)512) return; }
+	if (hexaHolderNum_[h] == (size_t)0) hexaHolderObj_[h] = hexaHolderCurObj_;
+	hexaHolderTag_[h] = tag;
+	hexaHolderSite_[h] = site;
+	hexaHolderNum_[h]++;
+}
+static void hexaHolderEdge_(void* child) {
+	if (child == nullptr) return;
+	for (size_t i = (size_t)0; i < hexaHoldTgtN_; i++) {
+		if (hexaHoldTgt_[i] != child) continue;
+		hexaHolderNote_(hexaHolderCurTag_, hexaHolderCurSite_);
+		hexaHoldHit_[i] = hexaHolderCurObj_;
+		return;
+	}
+}
+static void* hexaFindTarget_ = nullptr;
+static void* hexaFoundObj_ = nullptr;
+static void hexaFindEdge_(void* child) {
+	if (hexaFoundObj_ != nullptr || hexaFindTarget_ == nullptr) return;
+	if (child == hexaFindTarget_) hexaFoundObj_ = hexaHolderCurObj_;
+}
+static void* hexaFindHolder_(void* target, void (*visitEdges)(void*, const void*, HexaEdgeFn_)) {
+	hexaFindTarget_ = target;
+	hexaFoundObj_ = nullptr;
+	for (size_t gi = (size_t)0; gi < HEXA_GROUP_COUNT && hexaFoundObj_ == nullptr; gi++) {
+		for (struct HexaPad_* d = hexaGroups_[gi].inUse_; d != nullptr && hexaFoundObj_ == nullptr; d = d->next_) {
+			void* hp = hexaChunkBaseIn_(d, gi);
+			if (hp == target) continue;
+			const void* htag = ((const void**)hp)[0];
+			if (htag == nullptr) continue;
+			hexaHolderCurObj_ = hp;
+			hexaHolderCurTag_ = htag;
+			hexaHolderCurSite_ = (hexaGroupPools_(gi) != (uint8_t)0) ? (void*)d->size_ : nullptr;
+			visitEdges(hp, htag, hexaFindEdge_);
+		}
+	}
+	return hexaFoundObj_;
+}
+static void* hexaPadSiteOf_(void* obj) {
+	for (size_t gi = (size_t)0; gi < HEXA_GROUP_COUNT; gi++) {
+		uint8_t pools_ = hexaGroupPools_(gi);
+		for (struct HexaPad_* d = hexaGroups_[gi].inUse_; d != nullptr; d = d->next_) {
+			if (hexaChunkBaseIn_(d, gi) != obj) continue;
+			return (pools_ != (uint8_t)0) ? (void*)d->size_ : nullptr;
+		}
+	}
+	return nullptr;
+}
+static void hexaHolderScanImpl_(const char* (*tagName)(const void*), void (*visitEdges)(void*, const void*, HexaEdgeFn_), void (*describe)(void*, const void*, char*, size_t)) {
+	static uint8_t on_ = (uint8_t)0;
+	if (on_ == (uint8_t)0) { on_ = (getenv("HEXA_HOLDERS") != nullptr) ? (uint8_t)2 : (uint8_t)1; }
+	if (on_ != (uint8_t)2) return;
+	const char* watch_ = getenv("HEXA_HOLDERS");
+	if (watch_ == nullptr || watch_[0] == 0) return;
+	// Optional length filter (`HEXA_HOLDERS_LEN=<n>`): the watched class is often
+	// an ARRAY, and a length identifies the exact literal (`len=8` = the tops
+	// model array, `len=130` = the recents submenu, `len=21` = the File menu).
+	const char* lenWant_ = getenv("HEXA_HOLDERS_LEN");
+	char lenPat_[48];
+	lenPat_[0] = 0;
+	if (lenWant_ != nullptr && lenWant_[0] != 0) snprintf(lenPat_, sizeof(lenPat_), "len=%s ", lenWant_);
+	size_t total_ = (size_t)0;
+	for (size_t gi = (size_t)0; gi < HEXA_GROUP_COUNT; gi++) {
+		for (struct HexaPad_* d = hexaGroups_[gi].inUse_; d != nullptr; d = d->next_) {
+			const void* tag = ((const void**)hexaChunkBaseIn_(d, gi))[0];
+			if (tag == nullptr) continue;
+			const char* nm = tagName(tag);
+			if (nm == nullptr || strstr(nm, watch_) == nullptr) continue;
+			if (lenPat_[0] != 0) {
+				char dsc_[160];
+				dsc_[0] = 0;
+				if (describe != nullptr) describe(hexaChunkBaseIn_(d, gi), tag, dsc_, sizeof(dsc_));
+				if (strncmp(dsc_, lenPat_, strlen(lenPat_)) != 0) continue;
+			}
+			total_++;
+		}
+	}
+	hexaHoldTgtN_ = 0;
+	for (size_t i = (size_t)0; i < (size_t)8; i++) hexaHoldHit_[i] = nullptr;
+	FILE* f = fopen("live-holders.log", "a");
+	if (f == nullptr) return;
+	fprintf(f, "live-holders watch=%s total=%llu live=%llu\n", watch_, (unsigned long long)total_, (unsigned long long)hexaLiveNum_);
+	if (total_ == (size_t)0) { fclose(f); return; }
+	size_t stride_ = total_ / (size_t)8;
+	if (stride_ == (size_t)0) stride_ = (size_t)1;
+	size_t seen_ = (size_t)0;
+	for (size_t gi = (size_t)0; gi < HEXA_GROUP_COUNT && hexaHoldTgtN_ < (size_t)8; gi++) {
+		for (struct HexaPad_* d = hexaGroups_[gi].inUse_; d != nullptr && hexaHoldTgtN_ < (size_t)8; d = d->next_) {
+			void* p = hexaChunkBaseIn_(d, gi);
+			const void* tag = ((const void**)p)[0];
+			if (tag == nullptr) continue;
+			const char* nm = tagName(tag);
+			if (nm == nullptr || strstr(nm, watch_) == nullptr) continue;
+			if (lenPat_[0] != 0) {
+				char dsc2_[160];
+				dsc2_[0] = 0;
+				if (describe != nullptr) describe(p, tag, dsc2_, sizeof(dsc2_));
+				if (strncmp(dsc2_, lenPat_, strlen(lenPat_)) != 0) continue;
+			}
+			if ((seen_ % stride_) == (size_t)0) { hexaHoldPad_[hexaHoldTgtN_] = d; hexaHoldTgt_[hexaHoldTgtN_] = p; hexaHoldTgtN_++; }
+			seen_++;
+		}
+	}
+	for (size_t i = (size_t)0; i < hexaHoldTgtN_; i++) {
+		void* p = hexaHoldTgt_[i];
+		const void* tag = ((const void**)p)[0];
+		const char* nm = (tag != nullptr) ? tagName(tag) : nullptr;
+		// The sample's OWN birth site names the builder the retained shape came
+		// from; the holder lines below name who kept it. `rc > 1` means the
+		// holders below are not the only owners — read both together.
+		void* ssite = (hexaHoldPad_[i] != nullptr) ? (void*)hexaHoldPad_[i]->size_ : nullptr;
+		char desc_[160];
+		desc_[0] = 0;
+		if (describe != nullptr) describe(p, tag, desc_, sizeof(desc_));
+		fprintf(f, "  sample %llu %s rc=%d%s%s site=%s\n", (unsigned long long)i, (nm != nullptr ? nm : "(null)"), (int)((struct HexaHeader_*)p)->rc_, (desc_[0] != 0 ? " " : ""), desc_, hexaSiteName_(ssite));
+	}
+	for (int i = 0; i < 512; i++) { hexaHolderTag_[i] = nullptr; hexaHolderSite_[i] = nullptr; hexaHolderNum_[i] = (size_t)0; }
+	for (size_t gi = (size_t)0; gi < HEXA_GROUP_COUNT; gi++) {
+		uint8_t pools_ = hexaGroupPools_(gi);
+		for (struct HexaPad_* d = hexaGroups_[gi].inUse_; d != nullptr; d = d->next_) {
+			void* hp = hexaChunkBaseIn_(d, gi);
+			const void* htag = ((const void**)hp)[0];
+			if (htag == nullptr) continue;
+			hexaHolderCurObj_ = hp;
+			hexaHolderCurTag_ = htag;
+			hexaHolderCurSite_ = (pools_ != (uint8_t)0) ? (void*)d->size_ : nullptr;
+			visitEdges(hp, htag, hexaHolderEdge_);
+		}
+	}
+	size_t done[16];
+	for (int k = 0; k < 16; k++) done[k] = (size_t)512;
+	for (int rank = 0; rank < 16; rank++) {
+		size_t best = (size_t)0;
+		size_t bestIdx = (size_t)512;
+		for (size_t i = (size_t)0; i < (size_t)512; i++) {
+			if (hexaHolderNum_[i] == (size_t)0) continue;
+			int dup = 0;
+			for (int k = 0; k < rank; k++) { if (done[k] == i) { dup = 1; break; } }
+			if (dup != 0) continue;
+			if (hexaHolderNum_[i] > best) { best = hexaHolderNum_[i]; bestIdx = i; }
+		}
+		if (bestIdx == (size_t)512) break;
+		done[rank] = bestIdx;
+		const char* hnm = (hexaHolderTag_[bestIdx] != nullptr) ? tagName(hexaHolderTag_[bestIdx]) : "(null)";
+		char hdesc_[160];
+		hdesc_[0] = 0;
+		if (describe != nullptr && hexaHolderObj_[bestIdx] != nullptr) describe(hexaHolderObj_[bestIdx], hexaHolderTag_[bestIdx], hdesc_, sizeof(hdesc_));
+		fprintf(f, "  holder %d %s edges=%llu%s%s site=%s\n", rank + 1, (hnm != nullptr ? hnm : "(null)"), (unsigned long long)hexaHolderNum_[bestIdx], (hdesc_[0] != 0 ? " " : ""), hdesc_, hexaSiteName_(hexaHolderSite_[bestIdx]));
+	}
+	// The chain for ONE sample that HAS a holder: sample → its holder → its
+	// holder → … → ROOT. The root line names the object whose birth share was
+	// never handed back, which is the emitter site the fix has to belong to.
+	for (size_t i = (size_t)0; i < hexaHoldTgtN_; i++) {
+		if (hexaHoldHit_[i] == nullptr) continue;
+		hexaChainDump_(hexaHoldTgt_[i], tagName, visitEdges, describe, f);
+		break;
+	}
+	fclose(f);
+}
 
 // OOM diagnosis: HEXA_NEW call-site tracking (watchdog dumps top 10).
 // BSS array indexed by __LINE__ (hexa-native.cpp < 400k lines) — no heap, so
@@ -313,72 +540,69 @@ static void* hexaRawNewAt(size_t z, int line) {
 		return hexaPlatformRawAlloc(z);
 	#endif
 }
-static void* hexaCountedNewAt(size_t z, int line) {
-	if (z == (size_t)0) z = (size_t)1;
-	size_t gidx_ = hexaGroupOf_(z);
-	struct HexaGroup_* g_ = &hexaGroups_[gidx_];
+static struct HexaPad_* hexaPopAvail_(struct HexaGroup_* g_, size_t gidx_, size_t z) {
 	struct HexaPad_* d_ = g_->unused_;
-	if (d_ != nullptr) {
-		// Recycled block: same zeroed-memory contract as a fresh HeapAlloc
-		// (the emitter relies on it for omitted fields / `new` semantics).
-		// `z` bytes, not the group capacity: groups are chosen so that
-		// `group*HEXA_PAD >= z`, so this never writes past the request.
-		g_->unused_ = d_->next_;
-		memset((void*)((char*)d_ + HEXA_PAD), 0, z);
-		// `reused=`/`groups=` on the sweep line: proves the recycle list is
-		// actually serving births (a sweeper that only ever frees would show
-		// `reused=0` while RSS keeps climbing).
-		g_->reused_++;
+	if (d_ == nullptr) return nullptr;
+	g_->unused_ = d_->next_;
+	memset(hexaChunkBaseIn_(d_, gidx_), 0, z);
+	// `reused=` on the census line: proves the recycle lists are serving births.
+	g_->reused_++;
+	return d_;
+}
+
+static struct HexaPad_* hexaCarveChunk_(struct HexaGroup_* g_, size_t gidx_, size_t z, int line) {
+	uint8_t pools_ = hexaGroupPools_(gidx_);
+	size_t chunk_ = (pools_ != (uint8_t)0) ? hexaGroupChunk_(gidx_) : HEXA_CHUNK_OF(z);
+	struct HexaPad_* d_;
+	if (pools_ != (uint8_t)0) {
+		if (g_->left_ == (size_t)0) {
+			void* blk_ = hexaRawNewAt(chunk_ * HEXA_CHUNKS_PER_BLOCK, __LINE__);
+			if (blk_ == nullptr) return nullptr;
+			g_->bump_ = blk_;
+			g_->left_ = HEXA_CHUNKS_PER_BLOCK;
+		}
+		d_ = (struct HexaPad_*)((char*)g_->bump_ + chunk_ - HEXA_PAD);
+		g_->bump_ = (void*)((char*)g_->bump_ + chunk_);
+		g_->left_--;
 	} else {
-		// Allocate the GROUP's capacity, not the request. A recycled block
-		// must be able to serve ANY request routed to this size class, and
-		// HeapAlloc only guarantees the requested size (it is free to hand
-		// back exactly `z` usable bytes) — that mismatch is a memset overflow
-		// on the next pop, i.e. silent heap corruption. The "large" group is
-		// never recycled, so it allocates the exact request.
-		size_t allocZ_ = (hexaGroupPools_(gidx_) != (uint8_t)0) ? (gidx_ * HEXA_PAD + HEXA_PAD) : (z + HEXA_PAD);
-		d_ = (struct HexaPad_*)(hexaRawNewAt(allocZ_, line));
-		if (d_ == nullptr) return nullptr;
+		void* base_ = hexaRawNewAt(chunk_, line);
+		if (base_ == nullptr) return nullptr;
+		d_ = (struct HexaPad_*)((char*)base_ + chunk_ - HEXA_PAD);
 	}
-	d_->group_ = gidx_;
+	d_->size_ = chunk_;
+	return d_;
+}
+
+static void* hexaCountedNewAt(size_t gidx_, size_t z, int line) {
+	if (z == (size_t)0) z = (size_t)1;
+	struct HexaGroup_* g_ = &hexaGroups_[gidx_];
+	g_->born_++;
+	struct HexaPad_* d_ = hexaPopAvail_(g_, gidx_, z);
+	if (d_ == nullptr && hexaSweeping_ == (uint8_t)0 && hexaGroupPools_(gidx_) != (uint8_t)0 && g_->born_ >= g_->scanAt_) {
+		hexaSweepLatch_();
+		if (hexaSweepMode_ != 4 && hexaSweepMode_ != 5) {
+			hexaSweeping_ = (uint8_t)1;
+			hexaGroupReclaims_++;
+			// `stats_ = 0`: the live-string census belongs to the explicit full
+			// pass, which resets it before walking.
+			hexaSweepGroup_(g_, (uint8_t)0);
+			hexaSweeping_ = (uint8_t)0;
+			d_ = hexaPopAvail_(g_, gidx_, z);
+		}
+		g_->scanAt_ = g_->born_ + ((g_->live_ >> 3) > HEXA_RECLAIM_MIN ? (g_->live_ >> 3) : HEXA_RECLAIM_MIN);
+	}
+	if (d_ == nullptr) d_ = hexaCarveChunk_(g_, gidx_, z, line);
+	if (d_ == nullptr) return nullptr;
+	void* base_ = hexaChunkBaseIn_(d_, gidx_);
+	if (hexaSiteOn_ < 0) hexaSiteLatch_();
+	if (hexaSiteOn_ != 0 && hexaGroupPools_(gidx_) != (uint8_t)0) d_->size_ = (size_t)hexaSiteOf_();
 	d_->next_ = g_->inUse_;
 	g_->inUse_ = d_;
 	g_->live_++;
 	if (g_->live_ > g_->peak_) g_->peak_ = g_->live_;
 	hexaLiveNum_++;
-	((struct HexaHeader_*)((char*)d_ + HEXA_PAD))->rc_ = (int32_t)1;
-	// D6 self-budgeting: a group that ran dry reclaims ITS OWN dead entries
-	// (O(group)) instead of waiting for the periodic full pass. Two limits keep
-	// that from becoming the new hot spot: a GLOBAL rate limit (one attempt per
-	// `hexaReclaimBudget_` dry allocations) and a PER-GROUP growth back-off —
-	// after an attempt, the group is not walked again until it has grown by
-	// ~25 %. Without the back-off a large, fully-live group turns every dry
-	// allocation into a scan of its whole membership (measured: boot 6 s → 9 s).
-	// The `hexaSweeping_` guard makes a reclaim triggered by a user
-	// destructor's allocation a no-op.
-	if (g_->unused_ == nullptr && hexaSweeping_ == (uint8_t)0 && hexaGroupPools_(gidx_) != (uint8_t)0 && g_->live_ >= g_->nextTryAt_) {
-		if (hexaReclaimBudget_ == (size_t)0) {
-			hexaReclaimBudget_ = (size_t)2048;
-			hexaSweepLatch_();
-			// mode 4 = log only, mode 5 = OFF (no reclaim at all — the true
-			// baseline for "is this cost the sweeper?"; 4 still walks).
-			if (hexaSweepMode_ != 4 && hexaSweepMode_ != 5) {
-				hexaSweeping_ = (uint8_t)1;
-				hexaReclaimGroup_(g_);
-				hexaSweeping_ = (uint8_t)0;
-				g_->nextTryAt_ = g_->live_ + (g_->live_ / (size_t)4) + (size_t)64;
-			}
-		} else {
-			hexaReclaimBudget_--;
-		}
-	}
-	// Periodic full pass: the leak-debug aid / safety net for blocks whose
-	// group never goes dry (D6 keeps it OFF the hot path).
-	if (++hexaAllocSinceSweep_ >= (size_t)65536) {
-		hexaAllocSinceSweep_ = 0;
-		hexaSweep();
-	}
-	return (void*)((char*)d_ + HEXA_PAD);
+	((struct HexaHeader_*)base_)->rc_ = (int32_t)1;
+	return base_;
 }
 
 //#define Array_$Null$int32_t$_ Array_$int32_t$_
