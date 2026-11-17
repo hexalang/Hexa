@@ -126,6 +126,505 @@ class ArcInserter {
 		return s
 	}
 
+	fun ensureBlock(s: Statement): Statement {
+		if s == null {
+			return s
+		}
+
+		switch s {
+			case Block(_): return s
+			case _: return Statement.Block([s])
+		}
+	}
+
+	fun rebuildBodies(s: Statement): Statement {
+		if s == null {
+			return s
+		}
+
+		switch s {
+			case If(cond, then, else_):
+				if else_ == null {
+					return Statement.If(cond, this.ensureBlock(then), null)
+				}
+				return Statement.If(cond, this.ensureBlock(then), this.ensureBlock(else_))
+			case While(cond, body, pre):
+				return Statement.While(cond, this.ensureBlock(body), pre)
+			case For(name, over, by, reverse):
+				return Statement.For(name, over, this.ensureBlock(by), reverse)
+			case PlainSwitch(index, cases, stmts):
+				var k = 0
+
+				while k < stmts.length {
+					stmts[k] = this.ensureBlock(stmts[k])
+					k++
+				}
+				return s
+			case PatternSwitch(index, cases, stmts, guards, binds):
+				var k = 0
+
+				while k < stmts.length {
+					stmts[k] = this.ensureBlock(stmts[k])
+					k++
+				}
+
+				for b in binds {
+					var j = 0
+
+					while j < b.length {
+						b[j] = this.ensureBlock(b[j])
+						j++
+					}
+				}
+				return s
+			case Try(body, types, vars, catches, temp):
+				var k = 0
+
+				while k < catches.length {
+					catches[k] = this.ensureBlock(catches[k])
+					k++
+				}
+				return Statement.Try(this.ensureBlock(body), types, vars, catches, temp)
+			case _: return s
+		}
+	}
+
+	let arcAsyncNames [String : Bool] = [:]
+	var arcAsyncBuilt Bool = false
+
+	fun buildArcAsyncNames() {
+		if arcAsyncBuilt {
+			return
+		}
+		arcAsyncBuilt = true
+
+		for func in niceProject.globalFuncs { switch func {
+				case Function(name, _, _, _, _, _, isAsync):
+					if isAsync, name != null {
+						arcAsyncNames.set(name, true)
+					}
+				case _:
+			} }
+
+		for cls in niceProject.classes {
+			if cls.template {
+				continue
+			}
+
+			for m in cls.methods { switch m {
+					case Function(mname, _, _, _, _, _, isAsync):
+						if isAsync {
+							arcAsyncNames.set(mname, true)
+							arcAsyncNames.set(cls.name + '_$' + mname, true)
+						}
+					case _:
+				} }
+
+			for m in cls.staticMethods { switch m {
+					case Function(mname, _, _, _, _, _, isAsync):
+						if isAsync {
+							arcAsyncNames.set(mname, true)
+							arcAsyncNames.set(cls.name + '_$' + mname, true)
+						}
+					case _:
+				} }
+		}
+	}
+
+	fun isAsyncCallExpr(e: Expression): Bool {
+		if e == null {
+			return false
+		}
+
+		switch e {
+			case Parenthesis(inner):
+				return this.isAsyncCallExpr(inner)
+			case Call(callee, _, _, _, _):
+				switch callee {
+					case Ident(name, _):
+						return arcAsyncNames.get(name) == true
+					case Dot(_, name, _):
+						return arcAsyncNames.get(name) == true
+					case _:
+						return false
+				}
+			case _:
+				return false
+		}
+	}
+
+	fun isHoistableShare(e: Expression): Bool {
+		if e == null {
+			return false
+		}
+
+		switch e {
+			case Array(_, _): return false
+			case Object(_, _, _): return false
+			case Map(_, _, _, _, _): return false
+			case New(_, _, _):
+				return this.needsRefRetain(this.hoistTypeOf(e))
+			case Parenthesis(inner): return this.isHoistableShare(inner)
+			case _:
+		}
+
+		if not this.isOwnedReadOrFresh(e) {
+			return false
+		}
+
+		if this.isAsyncCallExpr(e) {
+			return false
+		}
+
+		if this.isAnyTempDynamicRead(e) or this.isAnyTypedDynamicRead(e) {
+			return true
+		}
+
+		if this.needsFatRetain(this.hoistTypeOf(e)) {
+			return false
+		}
+
+		switch e {
+			case Index(_, _, _):
+				return this.needsRefRetain(this.hoistTypeOf(e))
+			case _:
+		}
+
+		if not this.isCallShape(e) {
+			return false
+		}
+
+		let t = this.niceTypeOf(e) ?? this.getType(e)
+
+		if t == null {
+			return false
+		}
+
+		return this.needsRefRetain(this.hoistTypeOf(e))
+	}
+
+	fun isCallShape(e: Expression): Bool {
+		if e == null {
+			return false
+		}
+
+		switch e {
+			case Call(_, _, _, _, _): return true
+			case Parenthesis(inner): return this.isCallShape(inner)
+			case _: return false
+		}
+	}
+
+	fun isHoistableDynamicRead(e: Expression): Bool {
+		if e == null {
+			return false
+		}
+
+		switch e {
+			case Dot(base, _, _):
+				let bt = this.niceTypeOf(base) ?? this.getType(base)
+				return this.isAnyPrintedShape(bt)
+			case Parenthesis(inner):
+				return this.isHoistableDynamicRead(inner)
+			case _:
+				return false
+		}
+	}
+
+	fun isManagedDynamicRead(e: Expression): Bool {
+		switch e {
+			case Parenthesis(inner):
+				return this.isManagedDynamicRead(inner)
+			case Dot(_, _, t):
+				if not this.isHoistableDynamicRead(e) {
+					return false
+				}
+
+				return t != null and t != this.typer.typeAny and this.needsRefRetain(t)
+			case _:
+				return false
+		}
+	}
+
+	fun hoistTypeOf(e: Expression): Type {
+		if this.isHoistableDynamicRead(e) {
+			return this.typer.typeAny
+		}
+
+		if this.isDynamicPlusOneCall(e) {
+			return this.typer.typeAny
+		}
+
+		let t = this.niceTypeOf(e) ?? this.getType(e)
+
+		if t == null {
+			return this.typer.typeAny
+		}
+
+		if this.isAnyPrintedShape(t) {
+			return this.typer.typeAny
+		}
+		return t
+	}
+
+	fun hoistReceivers(e: Expression, out: [Statement], leftmost: Bool): Expression {
+		return this.hoistRec(e, out, leftmost, false)
+	}
+
+	fun hoistRec(e: Expression, out: [Statement], leftmost: Bool, allowRoot: Bool): Expression {
+		if e == null or not leftmost {
+			return e
+		}
+
+		switch e {
+			case Dot(base, name, t):
+				let nb = this.hoistRec(base, out, true, true)
+
+				if this.isHoistableShare(nb) and not this.isManagedDynamicRead(nb) and not this.isAnyTypedDynamicRead(nb) {
+					let nt = this.hoistTypeOf(nb)
+					let tmp = this.unique('temp_recv')
+					out.push(Statement.Const(tmp, nb, nt))
+					arcReceiverHoists++
+					return this.hoistReadTail(Expression.Dot(Expression.Ident(tmp, nt), name, t), out, allowRoot)
+				}
+				return this.hoistReadTail(Expression.Dot(nb, name, t), out, allowRoot)
+			case Call(func, args, t, kind, expects):
+				var nf = this.hoistRec(func, out, true, false)
+				var na: [Expression] = []
+				var k = 0
+
+				while k < args.length {
+					na.push(this.hoistValue(this.hoistRec(args[k], out, true, true), out))
+					k++
+				}
+				return Expression.Call(nf, na, t, kind, expects)
+			case Binop(a, op, b, t):
+				let na = this.hoistValue(this.hoistRec(a, out, true, true), out)
+
+				if op == Token.LogicalAnd or op == Token.LogicalOr {
+					return Expression.Binop(na, op, b, t)
+				}
+				return Expression.Binop(na, op, this.hoistValue(this.hoistRec(b, out, true, true), out), t)
+			case Index(base, index, t):
+				return Expression.Index(this.hoistValue(this.hoistRec(base, out, true, true), out), this.hoistValue(this.hoistRec(index, out, true, true), out), t)
+			case Parenthesis(inner):
+				return Expression.Parenthesis(this.hoistRec(inner, out, true, allowRoot))
+			case _:
+				return e
+		}
+	}
+
+	fun hoistValue(e: Expression, out: [Statement]): Expression {
+		if not this.isHoistableShare(e) {
+			return e
+		}
+		if this.isStringType(this.hoistTypeOf(e)) {
+			return e
+		}
+		let nt = this.hoistTypeOf(e)
+		let tmp = this.unique('temp_val')
+		out.push(Statement.Const(tmp, e, nt))
+		arcValueHoists++
+		switch e {
+			case Index(_, _, _): arcIndexValueHoists++
+			case _:
+		}
+		return Expression.Ident(tmp, nt)
+	}
+
+	fun isScalarShape(t: Type): Bool {
+		if t == null {
+			return false
+		}
+
+		switch Type.unwrapNullable(t) {
+			case ClassInstance(c, _):
+				return c.name != null and this.arcBareNames.includes(c.name)
+			case Class(c):
+				return c.name != null and this.arcBareNames.includes(c.name)
+			case Unknown(inner):
+				return this.isScalarShape(inner.value)
+			case UnknownNullable(inner):
+				return this.isScalarShape(inner)
+			case _:
+				return false
+		}
+	}
+
+	fun isAnyTempDynamicRead(e: Expression): Bool {
+		if not this.isHoistableDynamicRead(e) {
+			return false
+		}
+
+		let t = this.niceTypeOf(e) ?? this.getType(e)
+
+		if t == null {
+			return false
+		}
+		return this.isScalarShape(t)
+	}
+
+	fun isAnyTypedDynamicRead(e: Expression): Bool {
+		if not this.isHoistableDynamicRead(e) {
+			return false
+		}
+
+		let t = this.niceTypeOf(e) ?? this.getType(e)
+
+		if t == null {
+			return false
+		}
+		return this.isAnyPrintedShape(t)
+	}
+
+	fun hoistReadTail(nd: Expression, out: [Statement], allowRoot: Bool): Expression {
+		if not allowRoot {
+			return nd
+		}
+
+		switch nd {
+			case Dot(b, n, t):
+				if not this.isAnyTempDynamicRead(nd) and not this.isAnyTypedDynamicRead(nd) {
+					return nd
+				}
+
+				let tmp = this.unique('temp_read')
+				out.push(Statement.Const(tmp, Expression.Dot(b, n, this.typer.typeAny), this.typer.typeAny))
+				arcReadHoists++
+				return Expression.Ident(tmp, this.typer.typeAny)
+			case _:
+				return nd
+		}
+	}
+
+	fun hoistCondition(cond: Expression, out: [Statement]): Expression {
+		let nc = this.hoistRec(cond, out, true, true)
+
+		if this.isHoistableShare(nc) {
+			let nt = this.hoistTypeOf(nc)
+			let tmp = this.unique('temp_cond')
+			out.push(Statement.Const(tmp, nc, nt))
+			arcCondHoists++
+			return Expression.Ident(tmp, nt)
+		}
+		return nc
+	}
+
+	fun lowerIfBinding(s: Statement): [Statement]? {
+		var name = ''
+		var expr: Expression? = null
+		var dt: Type? = null
+
+		switch s {
+			case Var(n, e, t):
+				name = n
+				expr = e
+				dt = t
+			case Const(n, e, t):
+				name = n
+				expr = e
+				dt = t
+			case _:
+				return null
+		}
+
+		if expr == null or dt == null {
+			return null
+		}
+
+		if this.niceProject.weakLocals.get(name) == true {
+			return null
+		}
+
+		var cond: Expression? = null
+		var armA: Expression? = null
+		var armB: Expression? = null
+
+		switch expr as!Expression {
+			case If(c, a, b, _):
+				if b == null {
+					return null
+				}
+				cond = c
+				armA = a
+				armB = b as!Expression
+			case _:
+				return null
+		}
+
+		if cond == null or armA == null or armB == null {
+			return null
+		}
+
+		var out: [Statement] = []
+		out.push(Statement.Var(name, null, dt))
+		out.push(Statement.If(cond as!Expression, Statement.Block([Statement.Assign(Expression.Ident(name, dt), armA as!Expression, dt)]), Statement.Block([Statement.Assign(Expression.Ident(name, dt), armB as!Expression, dt)])))
+		return out
+	}
+
+	fun ownsValueSlot(t: Type, expr: Expression): Bool {
+		var dt = t
+
+		if dt == null {
+			dt = this.niceTypeOf(expr) ?? this.getType(expr)
+		}
+
+		if dt == null {
+			return true
+		}
+		return this.needsRefRetain(dt)
+	}
+
+	fun hoistStatementReceivers(s: Statement, out: [Statement]): Statement {
+		switch s {
+			case Const(name, expr, t):
+				if expr != null {
+					return Statement.Const(name, this.hoistRec(expr, out, true, not this.ownsValueSlot(t, expr)), t)
+				}
+				return s
+			case Var(name, expr, t):
+				if expr != null {
+					return Statement.Var(name, this.hoistRec(expr, out, true, not this.ownsValueSlot(t, expr)), t)
+				}
+				return s
+			case Return(expr):
+				if expr != null {
+					return Statement.Return(this.hoistRec(expr, out, true, not this.ownsValueSlot(null, expr)))
+				}
+				return s
+			case Throw(expr):
+				if expr != null {
+					return Statement.Throw(this.hoistReceivers(expr, out, true))
+				}
+				return s
+			case Call(func, args, expects, kind):
+				var nargs: [Expression] = []
+				var ai = 0
+
+				while ai < args.length {
+					nargs.push(this.hoistRec(args[ai], out, true, true))
+					ai++
+				}
+				return Statement.Call(this.hoistRec(func, out, true, false), nargs, expects, kind)
+			case Assign(target, value, to):
+				return Statement.Assign(target, this.hoistRec(value, out, true, true), to)
+			case Assignop(target, op, value):
+				return Statement.Assignop(target, op, this.hoistRec(value, out, true, true))
+			case If(cond, then, else_):
+				return Statement.If(this.hoistCondition(cond, out), then, else_)
+			case PlainSwitch(index, cases, stmts):
+				return Statement.PlainSwitch(this.hoistCondition(index, out), cases, stmts)
+			case PatternSwitch(index, cases, stmts, guards, binds):
+				return Statement.PatternSwitch(this.hoistCondition(index, out), cases, stmts, guards, binds)
+			case Increment(expr):
+				return Statement.Increment(this.hoistReceivers(expr, out, true))
+			case Decrement(expr):
+				return Statement.Decrement(this.hoistReceivers(expr, out, true))
+			case _:
+				return s
+		}
+	}
+
 	/// Immortal retains: `globalVars` + class/enum `staticVars` live in
 	/// `HEXA_MAIN` with no scope exit (no `Defer` — immortals never release).
 	/// Borrowed inits (`let g = other`) need one `RefInc` so the shared
@@ -195,6 +694,7 @@ class ArcInserter {
 	}
 
 	fun insertArc() { // Main entry to process all top-level
+		this.buildArcAsyncNames()
 		// Hexa-implemented globals (their calls return +1): used to
 		// transfer call results instead of over-retaining them.
 		for func in niceProject.globalFuncs { switch func {
