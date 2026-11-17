@@ -1928,6 +1928,10 @@ class ArcInserter {
 				return this.isOwnedReadOrFresh(ea) and this.isOwnedReadOrFresh(eb)
 			case Parenthesis(inner):
 				return this.isOwnedBorrowedRead(inner)
+			case RemoveNullability(inner, _):
+				return this.isOwnedBorrowedRead(inner)
+			case UnsafeBitCast(inner, _):
+				return this.isOwnedBorrowedRead(inner)
 			case _:
 				return false
 		}
@@ -1948,7 +1952,12 @@ class ArcInserter {
 
 		switch Type.unwrapNullable(t) {
 			case ClassInstance(c, _):
+				if c.kind == ClassKind.Interface {
+					return true
+				}
 				return c.name == null
+			case Struct(_, _):
+				return true
 			case Unknown(inner):
 				if inner.value == null {
 					return true
@@ -2065,6 +2074,25 @@ class ArcInserter {
 		}
 	}
 
+	fun isBarrierElementStore(base: Expression): Bool {
+		if base == null {
+			return false
+		}
+
+		let bt = this.niceTypeOf(base)
+
+		if bt == null {
+			return false
+		}
+
+		switch bt {
+			case ClassInstance(c, _):
+				return c.fields.get('set') == ClassTypeField.Method
+			case _:
+				return false
+		}
+	}
+
 	/// Field names of the class currently processed (from the escape-census
 	/// key `Name_$method`; null at global scope). Scope-aware renames keep
 	/// locals from colliding, so a bare `ArrayPointer` Ident matching a field
@@ -2146,7 +2174,7 @@ class ArcInserter {
 	/// slot, store the temp (single rhs eval), take +1 for fresh rvalues and
 	/// retain for borrows, release the old at scope end. Returns the skip
 	/// count for the statement cursor.
-	fun emitElementStore(els: [Statement], i: Int, left: Expression, right: Expression, slotT: Type): Int {
+	fun emitElementStore(els: [Statement], i: Int, left: Expression, right: Expression, slotT: Type, barrier: Bool): Int {
 		let tempNew = this.unique('temp_new')
 		let tempOld = this.unique('temp_old')
 		let nt = Expression.Ident(tempNew, slotT)
@@ -2157,12 +2185,20 @@ class ArcInserter {
 
 		if this.isFreshOwned(right) {
 			els.spliceAndInsert(i + 3, 0, Statement.DeferRefDec([ot])) // Transfer +1, release old only
+
+			if barrier {
+				els.spliceAndInsert(i + 4, 0, Statement.DeferRefDec([nt]))
+				return 4
+			}
 			return 3
 		} else {
 			els.spliceAndInsert(i + 3, 0, Statement.RefInc([nt])) // Container owns +1
 			els.spliceAndInsert(i + 4, 0, Statement.DeferRefDec([ot])) // Release old at scope end
 			return 4
 		}
+
+		els.spliceAndInsert(i + 3, 0, Statement.DeferRefDec([ot])) // The store's retain is the share
+		return 3
 	}
 
 	/// Nice-carried type (set by the normalizer from the typer, preserved
