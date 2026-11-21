@@ -1,0 +1,478 @@
+// The Hexa Compiler
+// SPDX-FileCopyrightText: 2025-2026 Oleh Petrenko
+// SPDX-License-Identifier: MPL-2.0
+// This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
+
+/// Materializes the typer's IMPLICIT conversions as `Expression.ImplicitCast`.
+@final
+class CastInserter {
+	var niceProject: NiceProject
+
+	new (niceProject: NiceProject) {
+		this.niceProject = niceProject
+	}
+
+	fun insert() {
+		for i in this.niceProject.globalFuncs.length {
+			this.niceProject.globalFuncs[i] = this.walkStmt(this.niceProject.globalFuncs[i])
+		}
+
+		for cls in this.niceProject.classes {
+			for i in cls.methods.length {
+				cls.methods[i] = this.walkStmt(cls.methods[i])
+			}
+
+			for i in cls.staticMethods.length {
+				cls.staticMethods[i] = this.walkStmt(cls.staticMethods[i])
+			}
+		}
+
+		for enu in this.niceProject.enumsSimple {
+			for i in enu.staticMethods.length {
+				enu.staticMethods[i] = this.walkStmt(enu.staticMethods[i])
+			}
+		}
+
+		for enu in this.niceProject.enumsComplex {
+			for i in enu.staticMethods.length {
+				enu.staticMethods[i] = this.walkStmt(enu.staticMethods[i])
+			}
+		}
+
+		for i in this.niceProject.init.length {
+			this.niceProject.init[i] = this.walkStmt(this.niceProject.init[i])
+		}
+
+		return this.niceProject
+	}
+
+	fun typeOf(e: Expression): Type? {
+		if e == null {
+			return null
+		}
+
+		switch e {
+			case Ident(_, t): return t
+			case This(t): return t
+			case Dot(_, _, t): return t
+			case Index(_, _, t): return t
+			case Call(_, _, t, _, _): return t
+			case New(_, _, t): return t
+			case Binop(_, _, _, t): return t
+			case Array(_, t): return t
+			case Map(_, _, _, _, t): return t
+			case If(_, _, _, t): return t
+			case UnsafeBitCast(_, to): return to
+			case RemoveNullability(_, t): return t
+			case StringIndex(_, _, t): return t
+			case NativeOperator(_, _, _, _, t): return t
+			case Await(inner): return this.typeOf(inner)
+			case Assignop(target, _, _): return this.typeOf(target)
+			case Parenthesis(inner): return this.typeOf(inner)
+			case _: return null
+		}
+	}
+
+	fun isFat(t: Type?): Bool {
+		if t == null {
+			return false
+		}
+
+		switch t {
+			case Function(_, _, _): return true
+			case Nullable(inner): return this.isFat(inner)
+			case UnknownNullable(inner): return this.isFat(inner)
+			case Unknown(inner): return this.isFat(inner.value)
+			case _: return false
+		}
+	}
+
+	fun isNullable(t: Type?): Bool {
+		if t == null {
+			return false
+		}
+
+		switch t {
+			case Nullable(_): return true
+			case UnknownNullable(_): return true
+			case _: return false
+		}
+	}
+
+	fun isScalarName(t: Type?): Bool {
+		if t == null {
+			return false
+		}
+
+		switch Type.unwrapNullable(t) {
+			case ClassInstance(c, _):
+				return c.name == 'Int' or c.name == 'Int8' or c.name == 'Int16' or c.name == 'Int32' or c.name == 'Int64' or c.name == 'UInt8' or c.name == 'UInt16' or c.name == 'UInt32' or c.name == 'UInt64' or c.name == 'Float' or c.name == 'Float32' or c.name == 'Float64' or c.name == 'Number'
+			case Class(c):
+				return c.name == 'Int' or c.name == 'Float' or c.name == 'Bool' or c.name == 'Number'
+			case _:
+				return false
+		}
+	}
+
+	fun kindOf(from: Type?, to: Type?): ImplicitCastKind {
+		let typer = this.niceProject.typer
+
+		if to == typer.typeAny {
+			return ImplicitCastKind.ToAny
+		}
+
+		if from == typer.typeAny {
+			return ImplicitCastKind.FromAny
+		}
+
+		if this.isNullable(to) and not this.isNullable(from) {
+			return ImplicitCastKind.ToNullable
+		}
+
+		if this.isScalarName(from) and this.isScalarName(to) {
+			return ImplicitCastKind.Numeric
+		}
+
+		switch Type.unwrapNullable(from) {
+			case ClassInstance(a, _):
+				switch Type.unwrapNullable(to) {
+					case ClassInstance(b, _):
+						if a.name == b.name {
+							return ImplicitCastKind.ToNullable
+						}
+						return ImplicitCastKind.ClassUpcast
+					case Class(base):
+						if a.parent == base.parent or a.name == base.name {
+							return ImplicitCastKind.ClassUpcast
+						}
+					case _:
+				}
+			case _:
+		}
+		return ImplicitCastKind.Other
+	}
+
+	fun isInertShape(e: Expression): Bool {
+		switch e {
+			case Ident(_, _): return true
+			case This(_): return true
+			case Parenthesis(inner): return this.isInertShape(inner)
+			case _: return false
+		}
+	}
+
+	fun wrapArg(arg: Expression, to: Type?): Expression {
+		if to == null {
+			this.skippedUnknown++
+			return arg
+		}
+
+		switch to {
+			case Rest(_, _):
+				this.skippedRest++
+				return arg
+			case _:
+		}
+
+		if not this.isInertShape(arg) {
+			this.skippedHoistable++
+			return arg
+		}
+
+		let from = this.typeOf(arg)
+
+		if from == null {
+			this.skippedUnknown++
+			return arg
+		}
+
+		if from == to {
+			this.skippedIdentity++
+			return arg
+		}
+
+		if this.isFat(from) or this.isFat(to) {
+			this.skippedFat++
+			return arg
+		}
+
+		this.casts++
+		return Expression.ImplicitCast(arg, this.kindOf(from, to), to)
+	}
+
+	fun isAnyPrintedShape(t: Type?): Bool {
+		if t == null {
+			return false
+		}
+
+		if t == this.niceProject.typer.typeAny {
+			return true
+		}
+
+		switch Type.unwrapNullable(t) {
+			case ClassInstance(c, _):
+				if c.kind == ClassKind.Interface {
+					return true
+				}
+				return c.name == null
+			case Struct(_, _):
+				return true
+			case Unknown(inner):
+				if inner.value == null {
+					return true
+				}
+				return this.isAnyPrintedShape(inner.value)
+			case _:
+				return false
+		}
+	}
+
+	fun skipArgCasts(callee: Expression): Bool {
+		switch callee {
+			case Dot(_, _, _):
+				return true
+			case Parenthesis(inner):
+				return this.skipArgCasts(inner)
+			case _:
+				return false
+		}
+	}
+
+	fun wrapArgs(func: Expression, args: [Expression], expects: [Type]?): [Expression] {
+		if expects == null {
+			return args
+		}
+
+		if this.skipArgCasts(func) {
+			this.skippedMethod += args.length
+			return args
+		}
+
+		let exp: [Type] = expects as![Type]
+		let out: [Expression] = []
+		var i = 0
+
+		while i < args.length {
+			switch args[i] {
+				case Spread(_):
+					out.push(args[i])
+					i++
+					continue
+				case _:
+			}
+
+			if i < exp.length {
+				out.push(this.wrapArg(args[i], exp[i]))
+			} else {
+				out.push(args[i])
+			}
+			i++
+		}
+
+		return out
+	}
+
+	fun walkStmt(s: Statement): Statement {
+		let out = this.walkStmtInner(s)
+
+		if out != s {
+			if let link = this.niceProject.globalLink.get(s) {
+				this.niceProject.globalLink.set(out, link)
+			}
+
+			if let pos = this.niceProject.statementPosition.get(s) {
+				this.niceProject.statementPosition.set(out, pos)
+			}
+		}
+
+		return out
+	}
+
+	fun walkStmtInner(s: Statement): Statement {
+		if s == null {
+			return s
+		}
+
+		switch s {
+			case Block(els):
+				return Statement.Block(this.walkList(els))
+			case Statements(els):
+				return Statement.Statements(this.walkList(els))
+			case Var(name, expr, dataType, isConst):
+				return Statement.Var(name, this.walkExpr(expr), dataType, isConst)
+			case Call(func, args, expects, kind):
+				this.noteCall(expects, args.length)
+				return Statement.Call(this.walkExpr(func), this.wrapArgs(func, this.walkArgList(args), expects), expects, kind)
+			case Assign(target, value, to):
+				return Statement.Assign(this.walkExpr(target), this.walkExpr(value), to)
+			case Assignop(target, op, value):
+				return Statement.Assignop(this.walkExpr(target), op, this.walkExpr(value))
+			case Return(e):
+				return Statement.Return(this.walkExpr(e))
+			case Throw(e):
+				return Statement.Throw(this.walkExpr(e))
+			case If(cond, then, else_):
+				return Statement.If(this.walkExpr(cond), this.walkStmt(then), this.walkStmt(else_))
+			case While(cond, body, pre):
+				return Statement.While(this.walkExpr(cond), this.walkStmt(body), pre)
+			case For(name, over, body, reverse):
+				return Statement.For(name, this.walkExpr(over), this.walkStmt(body), reverse)
+			case Try(expr, t, v, catches, temp):
+				let nc: [Statement] = []
+
+				for c in catches { nc.push(this.walkStmt(c)) }
+				return Statement.Try(this.walkStmt(expr), t, v, nc, temp)
+			case PlainSwitch(index, cases, stmts):
+				let ns: [Statement] = []
+
+				for st in stmts { ns.push(this.walkStmt(st)) }
+				return Statement.PlainSwitch(this.walkExpr(index), cases, ns)
+			case PatternSwitch(index, cases, stmts, guards, binds):
+				let ns2: [Statement] = []
+
+				for st in stmts { ns2.push(this.walkStmt(st)) }
+				let ng: [Expression] = []
+
+				for g in guards { ng.push(this.walkExpr(g)) }
+				let nb: [[Statement]] = []
+
+				for row in binds {
+					let nr: [Statement] = []
+
+					for st in row { nr.push(this.walkStmt(st)) }
+					nb.push(nr)
+				}
+				return Statement.PatternSwitch(this.walkExpr(index), cases, ns2, ng, nb)
+			case Function(name, body, args, defaults, ftype, variadic, isAsync):
+				let nd: [Expression] = []
+
+				for d in defaults { nd.push(this.walkExpr(d)) }
+				return Statement.Function(name, this.walkStmt(body), args, nd, ftype, variadic, isAsync)
+			case Increment(expr):
+				return Statement.Increment(this.walkExpr(expr))
+			case Decrement(expr):
+				return Statement.Decrement(this.walkExpr(expr))
+			case SuperConstructor(args):
+				return Statement.SuperConstructor(this.walkArgList(args))
+			case _:
+				return s
+		}
+	}
+
+	fun walkList(els: [Statement]): [Statement] {
+		let out: [Statement] = []
+
+		for el in els { out.push(this.walkStmt(el)) }
+		return out
+	}
+
+	fun walkArgList(args: [Expression]): [Expression] {
+		let out: [Expression] = []
+
+		for a in args { out.push(this.walkExpr(a)) }
+		return out
+	}
+
+	fun noteCall(expects: [Type]?, argCount: Int) {
+		this.calls++
+
+		if let exp = expects {
+			if exp.length == 0 {
+				this.callsNoExpects++
+			}
+			return
+		}
+
+		this.callsNoExpects++
+	}
+
+	fun walkExpr(e: Expression): Expression {
+		let out = this.walkExprInner(e)
+
+		if out != e {
+			if this.niceProject.native.get(e) == true {
+				this.niceProject.native.set(out, true)
+			}
+
+			if let t = this.niceProject.expressionType.get(e) {
+				this.niceProject.expressionType.set(out, t)
+			}
+
+			if let pos = this.niceProject.expressionPosition.get(e) {
+				this.niceProject.expressionPosition.set(out, pos)
+			}
+		}
+
+		return out
+	}
+
+	fun walkExprInner(e: Expression): Expression {
+		if e == null {
+			return e
+		}
+
+		switch e {
+			case Parenthesis(inner):
+				return Expression.Parenthesis(this.walkExpr(inner))
+			case Dot(base, name, t):
+				return Expression.Dot(this.walkExpr(base), name, t)
+			case Index(base, idx, t):
+				return Expression.Index(this.walkExpr(base), this.walkExpr(idx), t)
+			case Call(func, args, t, kind, expects):
+				this.noteCall(expects, args.length)
+				return Expression.Call(this.walkExpr(func), this.wrapArgs(func, this.walkArgList(args), expects), t, kind, expects)
+			case New(e2, args, t):
+				return Expression.New(this.walkExpr(e2), this.walkArgList(args), t)
+			case Binop(a, op, b, t):
+				return Expression.Binop(this.walkExpr(a), op, this.walkExpr(b), t)
+			case Unop(op, postfix, inner):
+				return Expression.Unop(op, postfix, this.walkExpr(inner))
+			case Await(inner):
+				return Expression.Await(this.walkExpr(inner))
+			case Elvis(a, b):
+				return Expression.Elvis(this.walkExpr(a as!Expression), this.walkExpr(b as!Expression))
+			case If(cond, a, b, t):
+				return Expression.If(this.walkExpr(cond), this.walkExpr(a), this.walkExpr(b), t)
+			case Array(els, t):
+				return Expression.Array(this.walkArgList(els), t)
+			case Object(names, els, types):
+				return Expression.Object(names, this.walkArgList(els), types)
+			case Map(keys, values, kt, vt, t):
+				return Expression.Map(this.walkArgList(keys), this.walkArgList(values), kt, vt, t)
+			case UnsafeBitCast(inner, to):
+				return Expression.UnsafeBitCast(this.walkExpr(inner), to)
+			case RemoveNullability(inner, to):
+				return Expression.RemoveNullability(this.walkExpr(inner), to)
+			case Is(inner, of):
+				return Expression.Is(this.walkExpr(inner), of)
+			case Assignop(target, op, value):
+				return Expression.Assignop(this.walkExpr(target), op, this.walkExpr(value))
+			case NativeOperator(kind, args, name, params, t):
+				return Expression.NativeOperator(kind, this.walkArgList(args), name, params, t)
+			case EnumTag(inner):
+				return Expression.EnumTag(this.walkExpr(inner))
+			case Enum(enumType, tagName, tag, args):
+				return Expression.Enum(enumType, tagName, this.walkExpr(tag), this.walkArgList(args))
+			case EnumParameter(inner, idx):
+				return Expression.EnumParameter(this.walkExpr(inner), idx)
+			case Spread(inner):
+				return Expression.Spread(this.walkExpr(inner))
+			case StringConcatenation(l, r):
+				return Expression.StringConcatenation(this.walkExpr(l), this.walkExpr(r))
+			case StringIndex(inner, idx, t):
+				return Expression.StringIndex(this.walkExpr(inner), this.walkExpr(idx), t)
+			case Function(name, body, args, defaults, ftype, isAsync):
+				let nd: [Expression] = []
+
+				for d in defaults { nd.push(this.walkExpr(d)) }
+				return Expression.Function(name, this.walkStmt(body), args, nd, ftype, isAsync)
+			case Arrow(body, args, defaults, types, returns, ftype, isAsync):
+				let nd2: [Expression] = []
+
+				for d in defaults { nd2.push(this.walkExpr(d)) }
+				return Expression.Arrow(this.walkExpr(body), args, nd2, types, returns, ftype, isAsync)
+			case _:
+				return e
+		}
+	}
+}
