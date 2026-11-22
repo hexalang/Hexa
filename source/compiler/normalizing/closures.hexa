@@ -52,9 +52,6 @@
 /// tag switches — every future MISS line now names the exact Nice case.
 /// 4. FIXED `This`/`Elvis` rewrite arms (was a live C2355 + a latent C2065
 /// hole); THIS-LEAK in the verifier proves the `this` half.
-/// IR status: `CallKind.Closure` (F1.2) tags lifted-call sites (genC fat-call);
-/// `Expression.CapturedVar` is reserved and explicitly handled (no producer
-/// yet — any occurrence logs `CAPTUREDVAR-SEEN`).
 @final
 class ClosureLifter {
 	var niceProject: NiceProject // The IR to mutate
@@ -1389,10 +1386,8 @@ class ClosureLifter {
 			// real node can collide with it
 			kind.parent = Node.Ident(envClassName, null)
 			kind.useless = false
-
 			let instanceType = Type.ClassInstance(kind, null)
 			envInstance = instanceType
-
 			let nc = new NiceClass()
 			nc.external = false
 			nc.useless = false
@@ -1438,7 +1433,6 @@ class ClosureLifter {
 					ftype = exprType(cellBase)
 				}
 
-				kind.fieldNames.push(name)
 				kind.fieldRenames.push(name)
 				kind.fieldStatic.push(false)
 				kind.fieldInitialized.push(false)
@@ -1446,6 +1440,7 @@ class ClosureLifter {
 				kind.immutable.push(false)
 				kind.fields.set(name, ClassTypeField.Variable)
 				nc.vars.push(Statement.Var(name, null, ftype))
+				nc.fieldNames.push(name)
 			}
 
 			pendingClasses.push(nc)
@@ -1615,8 +1610,8 @@ class ClosureLifter {
 		if captures.length > 0 {
 			envDataType = envInstance as!NiceType
 		}
-		var origFargs: [FunctionArgument] = []
-		var origReturns: Type = niceProject.typer.typeAny
+		var origFargs: [NiceFunctionArgument] = []
+		var origReturns: NiceType = niceProject.typeAny
 		var origVariadic = false
 		switch funcType {
 			case Function(fa, fr, fv):
@@ -1648,8 +1643,8 @@ class ClosureLifter {
 		var newBody = newBodyRawKept
 
 		if captures.length > 0 {
-			let castInit = Expression.UnsafeBitCast(Expression.Ident('$env', niceProject.typer.typeAny), envInstance as!Type)
-			let castVar = Statement.Var('envT$' + id, castInit, envInstance as!Type)
+			let castInit = Expression.UnsafeBitCast(Expression.Ident('$env', niceProject.typeAny), envInstance as!NiceType)
+			let castVar = Statement.Var('envT$' + id, castInit, envInstance as!NiceType, false)
 			newBody = Statement.Block([castVar, newBodyRawKept])
 			traceLog('FAT-IMPL       closure$' + id + ' env-first fields=' + captures.length)
 		} else {
