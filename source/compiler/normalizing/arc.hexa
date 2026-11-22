@@ -12,16 +12,9 @@
 @final
 class ArcInserter {
 	var niceProject: NiceProject // The IR to mutate
-	var typer: Typer // For types, needsARC uses typer.types if needed
-	var expressionType: [Expression : Type] // Copy from niceProject.expressionType
+	var expressionType: [Expression : NiceType] // Copy from niceProject.expressionType
 	var id Int = 0
-	// C-scalar or inline-layout class names: plain ints/floats/bool, C type
-	// aliases and by-value wrappers carry no `rc_` header — never retain.
-	// (Fast path; the struct-decorator + NiceClass checks below decide.)
-	let arcBareNames = ['Int', 'Int8', 'Int16', 'Int32', 'Int64', 'UInt8', 'UInt16', 'UInt32', 'UInt64', 'Float', 'Float32', 'Number', 'Bool', 'CBool', 'Void', 'SizeOfPointer', 'SignedSizeOfPointer', 'CString8', 'CString16', 'StackAsciiString', 'HeapAsciiString', 'Embed', 'ByValue']
-	// Names of emitted managed classes (built lazily): only these get an
-	// `rc_` header from the C printer, so only these may be retained.
-	let rcClassNames [String : Bool] = [:]
+	let rcClasses [NiceClass : Bool] = [:]
 	var rcNamesBuilt Bool = false
 	// Escape-map key of the top-level function currently processed (global
 	// name or `Class_$method`, same scheme as the reflect census). Guides
@@ -64,11 +57,10 @@ class ArcInserter {
 	// NOTE: this runs after ClosureLifter, so lifted `closure$N` globals
 	// ARE in this map — sound, since their Block returns take +1 by the
 	// same rule (fat-call wrappers forward the same value).
-	let arcHexaReturns [String : Type] = [:]
+	let arcHexaReturns [String : NiceType] = [:]
 
 	new (niceProject: NiceProject) {
 		this.niceProject = niceProject
-		this.typer = niceProject.typer
 		this.expressionType = niceProject.expressionType // Assume map is accessible
 	}
 
@@ -340,29 +332,29 @@ class ArcInserter {
 					return false
 				}
 
-				return t != null and t != this.typer.typeAny and this.needsRefRetain(t)
+				return t != null and (not NiceType.isBuiltin(t, NiceBuiltin.Any)) and this.needsRefRetain(t)
 			case _:
 				return false
 		}
 	}
 
-	fun hoistTypeOf(e: Expression): Type {
+	fun hoistTypeOf(e: Expression): NiceType {
 		if this.isHoistableDynamicRead(e) {
-			return this.typer.typeAny
+			return this.niceProject.typeAny
 		}
 
 		if this.isDynamicPlusOneCall(e) {
-			return this.typer.typeAny
+			return this.niceProject.typeAny
 		}
 
 		let t = this.niceTypeOf(e) ?? this.getType(e)
 
 		if t == null {
-			return this.typer.typeAny
+			return this.niceProject.typeAny
 		}
 
 		if this.isAnyPrintedShape(t) {
-			return this.typer.typeAny
+			return this.niceProject.typeAny
 		}
 		return t
 	}
@@ -383,7 +375,7 @@ class ArcInserter {
 				if this.isHoistableShare(nb) and not this.isManagedDynamicRead(nb) and not this.isAnyTypedDynamicRead(nb) {
 					let nt = this.hoistTypeOf(nb)
 					let tmp = this.unique('temp_recv')
-					out.push(Statement.Const(tmp, nb, nt))
+					out.push(Statement.Var(tmp, nb, nt, true))
 					arcReceiverHoists++
 					return this.hoistReadTail(Expression.Dot(Expression.Ident(tmp, nt), name, t), out, allowRoot)
 				}
@@ -423,7 +415,7 @@ class ArcInserter {
 		}
 		let nt = this.hoistTypeOf(e)
 		let tmp = this.unique('temp_val')
-		out.push(Statement.Const(tmp, e, nt))
+		out.push(Statement.Var(tmp, e, nt, true))
 		arcValueHoists++
 		switch e {
 			case Index(_, _, _): arcIndexValueHoists++
@@ -432,23 +424,8 @@ class ArcInserter {
 		return Expression.Ident(tmp, nt)
 	}
 
-	fun isScalarShape(t: Type): Bool {
-		if t == null {
-			return false
-		}
-
-		switch Type.unwrapNullable(t) {
-			case ClassInstance(c, _):
-				return c.name != null and this.arcBareNames.includes(c.name)
-			case Class(c):
-				return c.name != null and this.arcBareNames.includes(c.name)
-			case Unknown(inner):
-				return this.isScalarShape(inner.value)
-			case UnknownNullable(inner):
-				return this.isScalarShape(inner)
-			case _:
-				return false
-		}
+	fun isScalarShape(t: NiceType): Bool {
+		return NiceType.isScalar(t)
 	}
 
 	fun isAnyTempDynamicRead(e: Expression): Bool {
@@ -489,9 +466,9 @@ class ArcInserter {
 				}
 
 				let tmp = this.unique('temp_read')
-				out.push(Statement.Const(tmp, Expression.Dot(b, n, this.typer.typeAny), this.typer.typeAny))
+				out.push(Statement.Var(tmp, Expression.Dot(b, n, this.niceProject.typeAny), this.niceProject.typeAny, true))
 				arcReadHoists++
-				return Expression.Ident(tmp, this.typer.typeAny)
+				return Expression.Ident(tmp, this.niceProject.typeAny)
 			case _:
 				return nd
 		}
@@ -503,24 +480,114 @@ class ArcInserter {
 		if this.isHoistableShare(nc) {
 			let nt = this.hoistTypeOf(nc)
 			let tmp = this.unique('temp_cond')
-			out.push(Statement.Const(tmp, nc, nt))
+			out.push(Statement.Var(tmp, nc, nt, true))
 			arcCondHoists++
 			return Expression.Ident(tmp, nt)
 		}
 		return nc
 	}
 
+	fun needsCondLowering(e: Expression): Bool {
+		if e == null {
+			return false
+		}
+
+		switch e {
+			case Parenthesis(inner): return this.needsCondLowering(inner)
+			case Binop(a, op, b, _):
+				if op == Token.LogicalAnd or op == Token.LogicalOr or op == Token.KAnd or op == Token.KOr {
+					if this.subtreeHasOwnedRead(b) {
+						return true
+					}
+				}
+				return this.needsCondLowering(a) or this.needsCondLowering(b)
+			case _:
+				return false
+		}
+	}
+
+	fun subtreeHasOwnedRead(e: Expression): Bool {
+		if e == null {
+			return false
+		}
+
+		if this.isOwnedReadOrFresh(e) {
+			return true
+		}
+
+		switch e {
+			case Parenthesis(inner): return this.subtreeHasOwnedRead(inner)
+			case Unop(_, _, inner): return this.subtreeHasOwnedRead(inner)
+			case RemoveNullability(inner, _): return this.subtreeHasOwnedRead(inner)
+			case UnsafeBitCast(inner, _): return this.subtreeHasOwnedRead(inner)
+			case ImplicitCast(inner, _, _): return this.subtreeHasOwnedRead(inner)
+			case Await(inner): return this.subtreeHasOwnedRead(inner)
+			case Binop(a, _, b, _): return this.subtreeHasOwnedRead(a) or this.subtreeHasOwnedRead(b)
+			case Elvis(a, b): return this.subtreeHasOwnedRead(a as!Expression) or this.subtreeHasOwnedRead(b as!Expression)
+			case Dot(base, _, _): return this.subtreeHasOwnedRead(base)
+			case Index(base, idx, _): return this.subtreeHasOwnedRead(base) or this.subtreeHasOwnedRead(idx)
+			case Call(f, args, _, _, _):
+				if this.subtreeHasOwnedRead(f) {
+					return true
+				}
+
+				for a in args {
+					if this.subtreeHasOwnedRead(a) {
+						return true
+					}
+				}
+				return false
+			case _:
+				return false
+		}
+	}
+
+	fun emitCondAssign(e: Expression, tname: String, out: [Statement]) {
+		switch e {
+			case Parenthesis(inner):
+				this.emitCondAssign(inner, tname, out)
+				return
+				case Binop(a, op, b, _):
+				if op == Token.KAnd or op == Token.LogicalAnd {
+					this.emitCondAssign(a, tname, out)
+					var guardedAnd: [Statement] = []
+					this.emitCondAssign(b, tname, guardedAnd)
+					out.push(Statement.If(Expression.Ident(tname, this.niceProject.typeBool), Statement.Block(guardedAnd), null))
+					return
+				}
+
+				if op == Token.KOr or op == Token.LogicalOr {
+					this.emitCondAssign(a, tname, out)
+					var guardedOr: [Statement] = []
+					this.emitCondAssign(b, tname, guardedOr)
+					out.push(Statement.If(Expression.Unop(Token.KNot, false, Expression.Ident(tname, this.niceProject.typeBool)), Statement.Block(guardedOr), null))
+					return
+				}
+			case _:
+		}
+
+		var atomHoists: [Statement] = []
+		let v = this.hoistValue(this.hoistRec(e, atomHoists, true, true), atomHoists)
+
+		for h in atomHoists { out.push(h) }
+		out.push(Statement.Assign(Expression.Ident(tname, this.niceProject.typeBool), v, null))
+	}
+
+	fun lowerCondToStatements(cond: Expression, out: [Statement]): Expression {
+		let tname = this.unique('temp_cond')
+		out.push(Statement.Var(tname, Expression.False, this.niceProject.typeBool, false))
+		this.emitCondAssign(cond, tname, out)
+		arcCondLowered++
+		return Expression.Ident(tname, this.niceProject.typeBool)
+	}
+
 	fun lowerIfBinding(s: Statement): [Statement]? {
 		var name = ''
 		var expr: Expression? = null
-		var dt: Type? = null
+		var dt: NiceType? = null
 
 		switch s {
 			case Var(n, e, t):
-				name = n
-				expr = e
-				dt = t
-			case Const(n, e, t):
 				name = n
 				expr = e
 				dt = t
@@ -557,12 +624,12 @@ class ArcInserter {
 		}
 
 		var out: [Statement] = []
-		out.push(Statement.Var(name, null, dt))
+		out.push(Statement.Var(name, null, dt, false))
 		out.push(Statement.If(cond as!Expression, Statement.Block([Statement.Assign(Expression.Ident(name, dt), armA as!Expression, dt)]), Statement.Block([Statement.Assign(Expression.Ident(name, dt), armB as!Expression, dt)])))
 		return out
 	}
 
-	fun ownsValueSlot(t: Type, expr: Expression): Bool {
+	fun ownsValueSlot(t: NiceType, expr: Expression): Bool {
 		var dt = t
 
 		if dt == null {
@@ -577,14 +644,9 @@ class ArcInserter {
 
 	fun hoistStatementReceivers(s: Statement, out: [Statement]): Statement {
 		switch s {
-			case Const(name, expr, t):
+			case Var(name, expr, t, isConst):
 				if expr != null {
-					return Statement.Const(name, this.hoistRec(expr, out, true, not this.ownsValueSlot(t, expr)), t)
-				}
-				return s
-			case Var(name, expr, t):
-				if expr != null {
-					return Statement.Var(name, this.hoistRec(expr, out, true, not this.ownsValueSlot(t, expr)), t)
+					return Statement.Var(name, this.hoistRec(expr, out, true, not this.ownsValueSlot(t, expr)), t, isConst)
 				}
 				return s
 			case Return(expr):
@@ -607,10 +669,21 @@ class ArcInserter {
 				}
 				return Statement.Call(this.hoistRec(func, out, true, false), nargs, expects, kind)
 			case Assign(target, value, to):
-				return Statement.Assign(target, this.hoistRec(value, out, true, true), to)
+				let ntarget = this.hoistRec(target, out, true, false)
+				return Statement.Assign(ntarget, this.hoistRec(value, out, true, true), to)
 			case Assignop(target, op, value):
-				return Statement.Assignop(target, op, this.hoistRec(value, out, true, true))
+				let ntargetop = this.hoistRec(target, out, true, false)
+				return Statement.Assignop(ntargetop, op, this.hoistRec(value, out, true, true))
 			case If(cond, then, else_):
+				if this.needsCondLowering(cond) {
+					var ifLow: [Statement] = []
+					let ifCond = this.lowerCondToStatements(cond, ifLow)
+					var ifBlock: [Statement] = []
+
+					for ib in ifLow { ifBlock.push(ib) }
+					ifBlock.push(Statement.If(ifCond, then, else_))
+					return Statement.Block(ifBlock)
+				}
 				return Statement.If(this.hoistCondition(cond, out), then, else_)
 			case PlainSwitch(index, cases, stmts):
 				return Statement.PlainSwitch(this.hoistCondition(index, out), cases, stmts)
@@ -634,17 +707,13 @@ class ArcInserter {
 	/// Instance field defaults arrive as explicit constructor-body Assigns
 	/// (reflect `lowerFieldDefaults`, genC-only) — ARC owns them via the
 	/// standard Dot-assign arm. No separate handling here.
-	fun collectImmortalRetains(): [Expression] {
-		let out: [Expression] = []
+	fun collectImmortalRetains(): [NiceSlot] {
+		let out: [NiceSlot] = []
 
 		for g in niceProject.globalVars { switch g {
 				case Var(name, expr, dataType):
 					if expr != null, this.needsRefRetain(dataType), not this.isFreshOwned(expr) {
-						out.push(Expression.Ident(name, dataType))
-					}
-				case Const(name, expr, dataType):
-					if expr != null, this.needsRefRetain(dataType), not this.isFreshOwned(expr) {
-						out.push(Expression.Ident(name, dataType))
+						out.push(NiceSlot.Local(name, dataType))
 					}
 				case _:
 			} }
@@ -653,11 +722,7 @@ class ArcInserter {
 			for v in cls.staticVars { switch v {
 					case Var(name, expr, dataType):
 						if expr != null, this.needsRefRetain(dataType), not this.isFreshOwned(expr) {
-							out.push(Expression.Dot(Expression.Ident(cls.name, this.typer.typeAny), name, dataType))
-						}
-					case Const(name, expr, dataType):
-						if expr != null, this.needsRefRetain(dataType), not this.isFreshOwned(expr) {
-							out.push(Expression.Dot(Expression.Ident(cls.name, this.typer.typeAny), name, dataType))
+							out.push(NiceSlot.Static(cls, name, dataType))
 						}
 					case _:
 				} }
@@ -667,11 +732,7 @@ class ArcInserter {
 			for v in enu.staticVars { switch v {
 					case Var(name, expr, dataType):
 						if expr != null, this.needsRefRetain(dataType), not this.isFreshOwned(expr) {
-							out.push(Expression.Dot(Expression.Ident(enu.name, this.typer.typeAny), name, dataType))
-						}
-					case Const(name, expr, dataType):
-						if expr != null, this.needsRefRetain(dataType), not this.isFreshOwned(expr) {
-							out.push(Expression.Dot(Expression.Ident(enu.name, this.typer.typeAny), name, dataType))
+							out.push(NiceSlot.ComplexEnumStatic(enu, name, dataType))
 						}
 					case _:
 				} }
@@ -681,11 +742,7 @@ class ArcInserter {
 			for v in enu.staticVars { switch v {
 					case Var(name, expr, dataType):
 						if expr != null, this.needsRefRetain(dataType), not this.isFreshOwned(expr) {
-							out.push(Expression.Dot(Expression.Ident(enu.name, this.typer.typeAny), name, dataType))
-						}
-					case Const(name, expr, dataType):
-						if expr != null, this.needsRefRetain(dataType), not this.isFreshOwned(expr) {
-							out.push(Expression.Dot(Expression.Ident(enu.name, this.typer.typeAny), name, dataType))
+							out.push(NiceSlot.EnumStatic(enu, name, dataType))
 						}
 					case _:
 				} }
@@ -762,7 +819,7 @@ class ArcInserter {
 			for init_block in niceProject.init { switch init_block {
 					case Block(els):
 						if not placed {
-							els.push(Statement.RefInc(immortal))
+							for s in immortal { els.push(Statement.RefInc(s)) }
 							arcImmortalRetains += immortal.length
 							placed = true
 						}
@@ -770,7 +827,10 @@ class ArcInserter {
 				} }
 
 			if not placed {
-				niceProject.init.push(Statement.Block([Statement.RefInc(immortal)]))
+				var immortalStmts: [Statement] = []
+
+				for s in immortal { immortalStmts.push(Statement.RefInc(s)) }
+				niceProject.init.push(Statement.Block(immortalStmts))
 				arcImmortalRetains += immortal.length
 			}
 		}
@@ -805,7 +865,6 @@ class ArcInserter {
 
 				while wp < els.length {
 					switch els[wp] {
-						case Const(name, _, _): this.takeWeakLocal(els[wp], name)
 						case Var(name, _, _): this.takeWeakLocal(els[wp], name)
 						case _:
 					}
@@ -817,7 +876,7 @@ class ArcInserter {
 
 				while i < els.length { // Use while to handle inserts
 					switch els[i] {
-						case Const(name, expr, dataType): // Carried payload type (shell rebuilds drop map entries — same loss as Return/Dot)
+						case Var(name, expr, dataType, isConst): // ONE declaration form, `isConst` carried through
 							// Recurse into the initializer first (F3.2): nested
 							// `Function`/`Arrow` bodies must get their own param
 							// prologues + return +1s. Pure-expression recursion
@@ -833,12 +892,12 @@ class ArcInserter {
 								let obj = Expression.Ident(name, guardType) // Object to ref count
 
 								if this.isOwnedReadOrFresh(expr) {
-									els.spliceAndInsert(i + 1, 0, Statement.DeferRefDec([obj])) // Transfer: +1 already, guard release only
+									els.spliceAndInsert(i + 1, 0, Statement.DeferRefDec(this.slot(obj))) // Transfer: +1 already, guard release only
 									arcTransferredInits++
 									i += 1
 								} else {
-									els.spliceAndInsert(i + 1, 0, Statement.RefInc([obj])) // Insert inc after decl
-									els.spliceAndInsert(i + 2, 0, Statement.DeferRefDec([obj])) // Insert dec after inc
+									els.spliceAndInsert(i + 1, 0, Statement.RefInc(this.slot(obj))) // Insert inc after decl
+									els.spliceAndInsert(i + 2, 0, Statement.DeferRefDec(this.slot(obj))) // Insert dec after inc
 									i += 2 // Skip inserted
 								}
 							}
@@ -884,8 +943,8 @@ class ArcInserter {
 									if arg_type != null and this.needsARC(arg_type) {
 										let temp_name = this.unique('temp_call_arg')
 										let temp = Expression.Ident(temp_name, arg_type)
-										pre_stmts.push(Statement.Const(temp_name, arg, arg_type)) // Materialize temp
-										pre_stmts.push(Statement.DeferRefDec([temp])) // Defer release
+										pre_stmts.push(Statement.Var(temp_name, arg, arg_type, true)) // Materialize temp
+										pre_stmts.push(Statement.DeferRefDec(this.slot(temp))) // Defer release
 										args[j] = temp // Replace arg with temp
 										arcCallTemps++
 									}
@@ -918,10 +977,10 @@ class ArcInserter {
 							if let rt = this.hexaCalleeReturns(func) {
 								if this.needsARC(rt) {
 									let tname = this.unique('temp_call_ret')
-									let anyT = this.typer.typeAny
+									let anyT = this.niceProject.typeAny
 									let t = Expression.Ident(tname, anyT)
-									els[i] = Statement.Const(tname, Expression.Call(func, args, rt, kind, expects), anyT)
-									els.spliceAndInsert(i + 1, 0, Statement.DeferRefDec([t]))
+									els[i] = Statement.Var(tname, Expression.Call(func, args, rt, kind, expects), anyT, true)
+									els.spliceAndInsert(i + 1, 0, Statement.DeferRefDec(this.slot(t)))
 									arcDiscardedCalls++
 									i += 1 // Skip inserted guard (Const needs no revisit)
 								}
@@ -932,6 +991,7 @@ class ArcInserter {
 
 							if right != null { this.processExpression(right) }
 							let left_dataType = this.niceTypeOf(left) ?? this.getType(left)
+							let slotType = this.slotTypeOf(left_dataType)
 
 							switch left {
 								case Ident(name, _):
@@ -940,7 +1000,7 @@ class ArcInserter {
 									// releases the old one (plain pointer store).
 									if this.isWeakLocal(name) {
 										arcWeakLocals++
-									} else if this.needsRefRetain(left_dataType) { // Handle reassign for ARC var
+									} else if this.needsRefRetain(slotType) { // Handle reassign for ARC var
 										let temp_name = this.unique('temp_old')
 										let temp = Expression.Ident(temp_name, left_dataType)
 										els.spliceAndInsert(i, 0, Statement.Const(temp_name, left, left_dataType)) // Save old
@@ -960,8 +1020,9 @@ class ArcInserter {
 									// (Index targets have their own arm below.)
 									arcDotAssignsSeen++
 									// Rebuilt Dots lose map entries; the carried
-									// payload type survives (falls back to the map).
-									let fieldType = this.niceTypeOf(left) ?? left_dataType
+									// payload type survives (falls back to the map),
+									// then the SLOT normalization above applies.
+									let fieldType = this.slotTypeOf(this.niceTypeOf(left) ?? left_dataType)
 
 									if this.isWeakDot(left) {
 										// Weak link (`@weak` field, e.g. the intern-bucket `next`
@@ -977,7 +1038,7 @@ class ArcInserter {
 											let temp = Expression.Ident(temp_name, fieldType)
 											els.spliceAndInsert(i, 0, Statement.Const(temp_name, left, fieldType)) // Save old field
 											if this.isFreshOwned(right) {
-												els.spliceAndInsert(i + 2, 0, Statement.DeferRefDec([temp])) // Transfer +1, release old only
+												els.spliceAndInsert(i + 2, 0, Statement.DeferRefDec(this.slot(temp))) // Transfer +1, release old only
 												i += 2 // Skip inserted
 											} else {
 												els.spliceAndInsert(i + 2, 0, Statement.RefInc([left])) // Inc new field after assign
@@ -999,9 +1060,9 @@ class ArcInserter {
 										if this.needsRefRetain(fieldType) {
 											let tempNew = this.unique('temp_new')
 											let nt = Expression.Ident(tempNew, fieldType)
-											els.spliceAndInsert(i, 0, Statement.Const(tempNew, right, fieldType))
+											els.spliceAndInsert(i, 0, Statement.Var(tempNew, right, fieldType, true))
 											els[i + 1] = Statement.Assign(left, nt, null)
-											els.spliceAndInsert(i + 2, 0, Statement.RefInc([nt]))
+											els.spliceAndInsert(i + 2, 0, Statement.RefInc(this.slot(nt)))
 											arcFieldStores++
 											i += 2 // Skip Const + guard (Assign needs no revisit)
 										}
@@ -1025,13 +1086,13 @@ class ArcInserter {
 
 											if slotT != null and (this.needsARC(slotT) or this.isAnyLike(slotT)) {
 												arcIndexStores++
-												i += this.emitElementStore(els, i, left, right, slotT)
+												i += this.emitElementStore(els, i, left, right, slotT, this.isBarrierElementStore(base))
 											}
 										} else {
 											if let bslot = this.containerBufferElement(base) {
 												if this.needsARC(bslot) or this.isAnyLike(bslot) {
 													arcBufferStores++
-													i += this.emitElementStore(els, i, left, right, bslot)
+													i += this.emitElementStore(els, i, left, right, bslot, false)
 												}
 											}
 										}
@@ -1045,9 +1106,9 @@ class ArcInserter {
 											if slotT != null and (this.needsARC(slotT) or this.isAnyLike(slotT)) {
 												let tempNew = this.unique('temp_new')
 												let nt = Expression.Ident(tempNew, slotT)
-												els.spliceAndInsert(i, 0, Statement.Const(tempNew, right, slotT))
+												els.spliceAndInsert(i, 0, Statement.Var(tempNew, right, slotT, true))
 												els[i + 1] = Statement.Assign(left, nt, null)
-												els.spliceAndInsert(i + 2, 0, Statement.RefInc([nt]))
+												els.spliceAndInsert(i + 2, 0, Statement.RefInc(this.slot(nt)))
 												arcIndexStores++
 												i += 2 // Skip Const + guard (Assign needs no revisit)
 											}
@@ -1078,8 +1139,8 @@ class ArcInserter {
 										let temp_right_name = this.unique('temp_right')
 										let temp_right = Expression.Ident(temp_right_name, left_type)
 										let binop = Expression.Binop(left, this.opWithoutAssign(op), right, left_type) // Helper opWithoutAssign: += -> +
-										els.spliceAndInsert(i, 0, Statement.Const(temp_old_name, left, left_type)) // Save old
-										els.spliceAndInsert(i + 1, 0, Statement.Const(temp_right_name, binop, left_type)) // Eval new
+										els.spliceAndInsert(i, 0, Statement.Var(temp_old_name, left, left_type, true)) // Save old
+										els.spliceAndInsert(i + 1, 0, Statement.Var(temp_right_name, binop, left_type, true)) // Eval new
 										els.spliceAndInsert(i + 2, 0, Statement.Assign(left, temp_right, null)) // Assign
 										// Fresh `left + right` transfers when
 										// `isFreshOwned` proves +1 (`StringConcatenation`,
@@ -1090,12 +1151,12 @@ class ArcInserter {
 										// NOTE: keep the cursor math in sync with the net
 										// insert count (transfer +4/-1, retain +5/-1).
 										if this.isFreshOwned(binop) {
-											els.spliceAndInsert(i + 3, 0, Statement.DeferRefDec([temp_old])) // Transfer +1, release old only
+											els.spliceAndInsert(i + 3, 0, Statement.DeferRefDec(this.slot(temp_old))) // Transfer +1, release old only
 											els.splice(i + 4, 1) // Remove original Assignop
 											i += 3 // Skip inserted (original removed)
 										} else {
-											els.spliceAndInsert(i + 3, 0, Statement.RefInc([left])) // Inc new
-											els.spliceAndInsert(i + 4, 0, Statement.DeferRefDec([temp_old])) // Dec old
+											els.spliceAndInsert(i + 3, 0, Statement.RefInc(this.slot(left))) // Inc new
+											els.spliceAndInsert(i + 4, 0, Statement.DeferRefDec(this.slot(temp_old))) // Dec old
 											els.splice(i + 5, 1) // Remove original Assignop
 											i += 4 // Skip to after inserts (original removed)
 										}
@@ -1150,19 +1211,16 @@ class ArcInserter {
 								// instead of skipping it (skipping frees live).
 								if retType == null {
 									switch expr {
-										case Ident(_, _): retType = this.typer.typeAny
-										case Dot(_, _, _): retType = this.typer.typeAny
-										case Index(_, _, _): retType = this.typer.typeAny
-										case Call(_, _, _, _, _): retType = this.typer.typeAny
-										case String(_): retType = this.typer.typeAny
-										case This(_): retType = this.typer.typeAny
+										case Ident(_, _): retType = this.niceProject.typeAny
+										case Dot(_, _, _): retType = this.niceProject.typeAny
+										case Index(_, _, _): retType = this.niceProject.typeAny
+										case Call(_, _, _, _, _): retType = this.niceProject.typeAny
+										case String(_): retType = this.niceProject.typeAny
+										case This(_): retType = this.niceProject.typeAny
 										case _:
 									}
 								}
 
-								if this.needsRefRetain(retType) {
-									if this.isLvalueExpr(expr) and not this.needsHoistForReturn(expr) {
-										els.spliceAndInsert(i, 0, Statement.RefInc([expr]))
 										arcReturnRetains++
 										i += 1 // Skip inserted
 									} else if this.isGuardedBagLiteral(expr) or not this.isFreshOwned(expr) {
@@ -1189,12 +1247,12 @@ class ArcInserter {
 
 									if throwType == null {
 										switch expr {
-											case Ident(_, _): throwType = this.typer.typeAny
-											case Dot(_, _, _): throwType = this.typer.typeAny
-											case Index(_, _, _): throwType = this.typer.typeAny
-											case Call(_, _, _, _, _): throwType = this.typer.typeAny
-											case String(_): throwType = this.typer.typeAny
-											case This(_): throwType = this.typer.typeAny
+											case Ident(_, _): throwType = this.niceProject.typeAny
+											case Dot(_, _, _): throwType = this.niceProject.typeAny
+											case Index(_, _, _): throwType = this.niceProject.typeAny
+											case Call(_, _, _, _, _): throwType = this.niceProject.typeAny
+											case String(_): throwType = this.niceProject.typeAny
+											case This(_): throwType = this.niceProject.typeAny
 											case _:
 										}
 									}
@@ -1213,11 +1271,11 @@ class ArcInserter {
 
 									if throwTypeL == null {
 										switch expr {
-											case Ident(_, _): throwTypeL = this.typer.typeAny
-											case Dot(_, _, _): throwTypeL = this.typer.typeAny
-											case Index(_, _, _): throwTypeL = this.typer.typeAny
-											case Call(_, _, _, _, _): throwTypeL = this.typer.typeAny
-											case This(_): throwTypeL = this.typer.typeAny
+											case Ident(_, _): throwTypeL = this.niceProject.typeAny
+											case Dot(_, _, _): throwTypeL = this.niceProject.typeAny
+											case Index(_, _, _): throwTypeL = this.niceProject.typeAny
+											case Call(_, _, _, _, _): throwTypeL = this.niceProject.typeAny
+											case This(_): throwTypeL = this.niceProject.typeAny
 											case _: // Immediates need no counting (`String`
 												// never lands here: non-lvalue, so the hoist
 												// arm above owns it)
@@ -1239,7 +1297,7 @@ class ArcInserter {
 			case Function(name, body, args, defaults, dataType, variadic, isAsync):
 				if body != null {
 					this.processStatement(body) // Recurse on body
-					let param_objs = []
+					let param_slots: [NiceSlot] = []
 
 					switch dataType {
 						case Function(types, returns):
@@ -1277,14 +1335,13 @@ class ArcInserter {
 										// `args` (the renamed parameter names) — the
 										// function TYPE keeps the raw source names and
 										// would reference undeclared identifiers
-										let obj = Expression.Ident(args[j], param_dataType)
-										param_objs.push(obj)
+										param_slots.push(NiceSlot.Local(args[j], param_dataType))
 									}
 								}
 							}
 					}
 
-					if param_objs.length > 0 {
+					if param_slots.length > 0 {
 						switch body { // Bodies are `Block` here (`wrapBodyToBlock`
 							// runs before this): unshift entry prologue in place.
 							case Block(els):
@@ -1362,7 +1419,7 @@ class ArcInserter {
 
 						switch cb {
 							case Block(els):
-								els.unshift(Statement.DeferRefDec([Expression.Ident(vars[k], types[k])]))
+								els.unshift(Statement.DeferRefDec(NiceSlot.Local(vars[k], types[k])))
 								arcCatchGuards++
 							case _:
 						}
@@ -1412,6 +1469,7 @@ class ArcInserter {
 			case Await(inner): this.processExpression(inner)
 			case Is(expr, _): this.processExpression(expr)
 			case RemoveNullability(expr, _): this.processExpression(expr)
+			case ImplicitCast(inner, _, _): this.processExpression(inner)
 			case Assignop(target, _, value): this.processExpression(target) this.processExpression(value)
 			case NativeOperator(_, args, _, _, _): for a in args { this.processExpression(a) }
 			case EnumTag(expr): this.processExpression(expr)
@@ -1450,6 +1508,9 @@ class ArcInserter {
 			case This(_):
 				return false
 			case Dot(base, _, _):
+				if this.isAnyPrintedShape(this.niceTypeOf(base) ?? this.getType(base)) {
+					return true
+				}
 				return not this.isPureTargetRead(base)
 			case Parenthesis(inner):
 				return this.needsHoistForReturn(inner)
@@ -1500,6 +1561,23 @@ class ArcInserter {
 		return this.weakLocals.includes(name)
 	}
 
+	fun isDynamicFieldStore(left: Expression): Bool {
+		switch left {
+			case Dot(base, _, _):
+				switch base {
+					case Ident(named):
+						if DataHelper.isTitleCase(named) {
+							return false
+						}
+					case _:
+				}
+				let bt = this.niceTypeOf(base) ?? this.getType(base)
+				return this.isAnyPrintedShape(bt)
+			case _:
+				return false
+		}
+	}
+
 	/// Weak-link Dot stores (`@weak` instance fields, e.g. the intern-bucket
 	/// `next` chain): the slot owns nothing by design. ARC stores into it
 	/// plainly — no retain of the new value (or the entry could never reach
@@ -1544,7 +1622,7 @@ class ArcInserter {
 	/// Innermost class name behind a value type, unwrapping the same
 	/// nullable/erased layers `needsARC` looks through (if-let temporaries
 	/// routinely keep the nullable shell). Null when unresolvable.
-	fun classNameOf(t: Type?): String? {
+	fun classNameOf(t: NiceType?): String? {
 		if t == null {
 			return null
 		}
@@ -1559,7 +1637,7 @@ class ArcInserter {
 			case UnknownNullable(inner):
 				return this.classNameOf(inner)
 			case Unknown(inner):
-				return this.classNameOf(inner.value)
+				return this.classNameOf(inner)
 			case _:
 				return null
 		}
@@ -1598,10 +1676,35 @@ class ArcInserter {
 		}
 	}
 
+	fun isDynamicPlusOneCall(e: Expression): Bool {
+		if e == null {
+			return false
+		}
+
+		if this.isAsyncCallExpr(e) {
+			return false
+		}
+
+		switch e {
+			case Call(callee, _, _, _, _):
+				switch callee {
+					case Dot(base, _, _):
+						let bt = this.niceTypeOf(base) ?? this.getType(base)
+						return this.isAnyPrintedShape(bt)
+					case _:
+						return false
+				}
+			case Parenthesis(inner):
+				return this.isDynamicPlusOneCall(inner)
+			case _:
+				return false
+		}
+	}
+
 	/// Declared return type of a provably-+1 call, or null (retain then).
 	/// Ident consults the Hexa-globals table; Dot resolves through the
 	/// receiver's class like `hexaMethodReturns` does.
-	fun hexaCalleeReturns(callee: Expression): Type? {
+	fun hexaCalleeReturns(callee: Expression): NiceType? {
 		if callee == null {
 			return null
 		}
@@ -1639,7 +1742,7 @@ class ArcInserter {
 	/// nullable/erased receivers — no unwrap here, so they stay on the
 	/// retaining path, leak-safe). Static access lands here the same way
 	/// (the base carries the class).
-	fun hexaMethodReturns(base: Expression, name: String): Type? {
+	fun hexaMethodReturns(base: Expression, name: String): NiceType? {
 		if base == null or name == null {
 			return null
 		}
@@ -1743,8 +1846,21 @@ class ArcInserter {
 			case Map(_, _, _, _, _):
 				return true
 			case Call(callee, _, _, _, _):
-				return this.isPlusOneCall(callee)
+				if this.isPlusOneCall(callee) {
+					return true
+				}
+				if this.isDynamicPlusOneCall(e) {
+					arcDynCallTransfers++
+					return true
+				}
+				return false
 			case Parenthesis(inner):
+				return this.isOwnedInit(inner)
+			case ImplicitCast(inner, _, _):
+				return this.isOwnedInit(inner)
+			case RemoveNullability(inner, _):
+				return this.isOwnedInit(inner)
+			case UnsafeBitCast(inner, _):
 				return this.isOwnedInit(inner)
 				// NOTE (history): a BROAD Binop-Add transfer arm lived here
 				// AV-read freed memory — a `+1` was skipped for a value genC
@@ -1768,13 +1884,10 @@ class ArcInserter {
 				}
 				return false
 			case If(_, then, else_, _):
-				// Both-branch-fresh ⇒ the selected branch's +1 is the
-				// value's +1. `isFreshOwned` (not `isOwnedInit`) so an
-				// lvalue branch (borrowed slot read) keeps the retain.
 				if else_ == null {
 					return false
 				}
-				return this.isFreshOwned(then) and this.isFreshOwned(else_ as!Expression)
+				return this.isOwnedReadOrFresh(then) and this.isOwnedReadOrFresh(else_ as!Expression)
 			case _:
 				return false
 		}
@@ -1818,16 +1931,16 @@ class ArcInserter {
 	/// through `Nullable` — `stringifyType` unwraps those to `String_*`, so
 	/// genC routes them through `combine_` too). `Unknown` shells stay out:
 	/// uninferred, hence unprovable.
-	fun isStringType(t: Type): Bool {
+	fun isStringType(t: NiceType): Bool {
 		if t == null {
 			return false
 		}
 
 		switch t {
 			case ClassInstance(c, _):
-				return c.name == 'String'
+				return c.builtin == NiceBuiltin.String
 			case Class(c):
-				return c.name == 'String'
+				return c.builtin == NiceBuiltin.String
 			case Nullable(inner):
 				return this.isStringType(inner)
 			case _:
@@ -1842,7 +1955,7 @@ class ArcInserter {
 	/// arm returns true for lvalue shapes today, so an lvalue right side
 	/// always takes the retaining path (retaining there only leaks, skipping
 	/// would free live once the sweep lands).
-	fun isUnnamedType(t: Type): Bool {
+	fun isUnnamedType(t: NiceType): Bool {
 		if t == null { return true }
 
 		switch t {
@@ -1861,18 +1974,29 @@ class ArcInserter {
 		}
 	}
 
+	fun slotTypeOf(t: NiceType): NiceType {
+		if t == null { return t }
+
+		if this.needsRefRetain(t) { return t }
+
+		if this.isAnyPrintedShape(t) { return this.niceProject.typeAny }
+		return t
+	}
+
 	fun isObjectLiteralExpr(e: Expression): Bool {
 		switch e {
 			case Object(_, _, _):
 				return true
 			case Parenthesis(inner):
 				return this.isObjectLiteralExpr(inner)
+			case ImplicitCast(inner, _, _):
+				return this.isObjectLiteralExpr(inner)
 			case _:
 				return false
 		}
 	}
 
-	fun guardTypeOf(dataType: Type, expr: Expression): Type? {
+	fun guardTypeOf(dataType: NiceType, expr: Expression): NiceType? {
 		if dataType != null and this.needsRefRetain(dataType) { return dataType }
 
 		if expr == null { return dataType }
@@ -1893,6 +2017,8 @@ class ArcInserter {
 				return false
 			case Parenthesis(inner):
 				return this.isAnyObjectMint(inner)
+			case ImplicitCast(inner, _, _):
+				return this.isAnyObjectMint(inner)
 			case _:
 				return false
 		}
@@ -1911,12 +2037,12 @@ class ArcInserter {
 					return false
 				}
 
-				switch Type.unwrapNullable(bt) {
+				switch NiceType.unwrapNullable(bt) {
 					case ClassInstance(c, _):
-						if c.name != 'Array' and c.name != 'Map' {
+						if c.builtin != NiceBuiltin.Array and c.builtin != NiceBuiltin.Map {
 							return false
 						}
-						return c.fields.get('get') == ClassTypeField.Method
+						return c.fields.get('get') == NiceMemberKind.Method
 					case _:
 						return false
 				}
@@ -1930,6 +2056,8 @@ class ArcInserter {
 				return this.isOwnedBorrowedRead(inner)
 			case RemoveNullability(inner, _):
 				return this.isOwnedBorrowedRead(inner)
+			case ImplicitCast(inner, _, _):
+				return this.isOwnedBorrowedRead(inner)
 			case UnsafeBitCast(inner, _):
 				return this.isOwnedBorrowedRead(inner)
 			case _:
@@ -1941,31 +2069,8 @@ class ArcInserter {
 		return this.isFreshOwned(e) or this.isOwnedBorrowedRead(e)
 	}
 
-	fun isAnyPrintedShape(t: Type?): Bool {
-		if t == null {
-			return false
-		}
-
-		if t == this.typer.typeAny {
-			return true
-		}
-
-		switch Type.unwrapNullable(t) {
-			case ClassInstance(c, _):
-				if c.kind == ClassKind.Interface {
-					return true
-				}
-				return c.name == null
-			case Struct(_, _):
-				return true
-			case Unknown(inner):
-				if inner.value == null {
-					return true
-				}
-				return this.isAnyPrintedShape(inner.value)
-			case _:
-				return false
-		}
+	fun isAnyPrintedShape(t: NiceType?): Bool {
+		return NiceType.printsAsAny(t)
 	}
 
 	fun isGuardedBagLiteral(e: Expression): Bool {
@@ -1980,8 +2085,10 @@ class ArcInserter {
 				if t == null {
 					return false
 				}
-				return t == this.typer.typeAny
+				return NiceType.isBuiltin(t, NiceBuiltin.Any)
 			case Parenthesis(inner):
+				return this.isGuardedBagLiteral(inner)
+			case ImplicitCast(inner, _, _):
 				return this.isGuardedBagLiteral(inner)
 			case _:
 				return false
@@ -2025,7 +2132,7 @@ class ArcInserter {
 	/// Element type behind an ARC-tracked container slot (Array<T> is T,
 	/// Map<K, V> is V). Raw buffers and unknown shapes return null so the
 	/// caller falls back to the rhs type (old behavior, F7.1 owns them).
-	fun elementTypeOf(base: Expression): Type? {
+	fun elementTypeOf(base: Expression): NiceType? {
 		if base == null {
 			return null
 		}
@@ -2038,11 +2145,11 @@ class ArcInserter {
 
 		switch bt {
 			case ClassInstance(c, generics):
-				if c.name == 'Array', generics.length > 0 {
+				if c.builtin == NiceBuiltin.Array, generics.length > 0 {
 					return generics[0]
 				}
 
-				if c.name == 'Map', generics.length > 1 {
+				if c.builtin == NiceBuiltin.Map, generics.length > 1 {
 					return generics[1]
 				}
 			case _:
@@ -2068,7 +2175,7 @@ class ArcInserter {
 
 		switch bt {
 			case ClassInstance(c, _):
-				return c.name == 'Array' or c.name == 'Map'
+				return c.builtin == NiceBuiltin.Array or c.builtin == NiceBuiltin.Map
 			case _:
 				return false
 		}
@@ -2087,7 +2194,7 @@ class ArcInserter {
 
 		switch bt {
 			case ClassInstance(c, _):
-				return c.fields.get('set') == ClassTypeField.Method
+				return c.fields.get('set') == NiceMemberKind.Method
 			case _:
 				return false
 		}
@@ -2109,10 +2216,6 @@ class ArcInserter {
 								if fname == name {
 									return true
 								}
-							case Const(fname, _, _):
-								if fname == name {
-									return true
-								}
 							case _:
 								continue
 						} }
@@ -2127,7 +2230,7 @@ class ArcInserter {
 	/// `T`. Local buffers (growth copies, slices, FFI boxes) and foreign
 	/// shapes stay out — moves need no ownership change. Returns the element
 	/// type or null.
-	fun containerBufferElement(base: Expression): Type? {
+	fun containerBufferElement(base: Expression): NiceType? {
 		if base == null {
 			return null
 		}
@@ -2140,7 +2243,7 @@ class ArcInserter {
 
 		switch bt {
 			case ClassInstance(c, generics):
-				if c.name != 'ArrayPointer' or generics.length == 0 {
+				if c.builtin != NiceBuiltin.ArrayPointer or generics.length == 0 {
 					return null
 				}
 
@@ -2197,7 +2300,7 @@ class ArcInserter {
 			return 4
 		}
 
-		els.spliceAndInsert(i + 3, 0, Statement.DeferRefDec([ot])) // The store's retain is the share
+		els.spliceAndInsert(i + 3, 0, Statement.DeferRefDec(this.slot(ot))) // The store's retain is the share
 		return 3
 	}
 
@@ -2208,7 +2311,7 @@ class ArcInserter {
 	/// Returns null when the type was never inferred or the shape carries
 	/// none. Scalar immediates (`Int/Float/Bool/Null`) need no arm (never
 	/// counted); `String` DOES (immortal interned object, see below).
-	fun niceTypeOf(e: Expression): Type? {
+	fun niceTypeOf(e: Expression): NiceType? {
 		if e == null {
 			return null
 		}
@@ -2224,7 +2327,7 @@ class ArcInserter {
 				// take the caller's +1, or the transfer release zeroes the
 				// shared global and the sweep frees it (UAF + mojibake).
 				// Scalar literal shapes need no arm (never counted).
-				return typer.typeString
+				return this.niceProject.typeString
 			case Dot(_, _, result):
 				return result
 			case Call(_, _, result, _, _):
@@ -2249,6 +2352,8 @@ class ArcInserter {
 				return result
 			case Assignop(target, _, _):
 				return this.niceTypeOf(target)
+			case ImplicitCast(inner, _, _):
+				return this.niceTypeOf(inner) ?? this.getType(inner)
 			case _:
 				return null
 		}
@@ -2283,7 +2388,7 @@ class ArcInserter {
 	/// erasure (leak-safe superset: extra shares only pin longer).
 	/// Unknown/dynamic boxes and pairs stay out (container-contract
 	/// territory).
-	fun needsFatRetain(dataType: Type): Bool {
+	fun needsFatRetain(dataType: NiceType): Bool {
 		if dataType == null {
 			return false
 		}
@@ -2296,7 +2401,7 @@ class ArcInserter {
 			case UnknownNullable(inner):
 				return this.needsFatRetain(inner)
 			case Unknown(inner):
-				return this.needsFatRetain(inner.value)
+				return this.needsFatRetain(inner)
 			case _:
 				return false
 		}
@@ -2307,7 +2412,7 @@ class ArcInserter {
 	/// `Any_isCounted_` guard — immediates/Bool singletons/null skip it).
 	/// Leak-only-if-over-conservative (extra shares pin longer); never a
 	/// missing share.
-	fun needsRefRetain(dataType: Type): Bool {
+	fun needsRefRetain(dataType: NiceType): Bool {
 		return this.needsARC(dataType) or this.needsFatRetain(dataType) or this.isAnyLike(dataType)
 	}
 
@@ -2318,12 +2423,12 @@ class ArcInserter {
 	/// A missing type (`null`) stays uncounted: without any static hint the
 	/// guarded form could misread a widened scalar as a pointer — leak-safe,
 	/// and returns already prove `returnUnknown == 0` on real corpora.
-	fun isAnyLike(dataType: Type): Bool {
+	fun isAnyLike(dataType: NiceType): Bool {
 		if dataType == null {
 			return false
 		}
 
-		if dataType == this.typer.typeAny {
+		if NiceType.isBuiltin(dataType, NiceBuiltin.Any) {
 			return true
 		}
 
@@ -2333,13 +2438,13 @@ class ArcInserter {
 			case UnknownNullable(inner):
 				return this.isAnyLike(inner)
 			case Unknown(inner):
-				return this.isAnyLike(inner.value)
+				return this.isAnyLike(inner)
 			case _:
 				return false
 		}
 	}
 
-	fun needsARC(dataType: Type): Bool { // As provided
+	fun needsARC(dataType: NiceType): Bool { // As provided
 		switch dataType {
 			case ClassInstance(c, _): return true // TODO c.api == ClassBinaryInterface.Normal // Heap class
 			case ClassInstance(c, _):
@@ -2353,14 +2458,12 @@ class ArcInserter {
 				// membership in the emitted NiceClasses — mirrors the C
 				// printer one-to-one: `declare`/foreign types never reach the
 				// printer, so they can never carry `rc_`.
-				if c.name == null {
+				if c == null or c.nameless {
 					return false
 				}
 
-				for s in arcBareNames {
-					if c.name == s {
-						return false
-					}
+				if NiceType.isBareClass(c) {
+					return false
 				}
 
 				if c.external {
@@ -2383,18 +2486,18 @@ class ArcInserter {
 					rcNamesBuilt = true
 
 					for nc in niceProject.classes {
-						rcClassNames.set(nc.name, true)
+						rcClasses.set(nc, true)
 					}
 				}
 
-				if rcClassNames.get(c.name) == null {
+				if rcClasses.get(c) == null {
 					return false
 				}
 
 				return true
 			case Nullable(inner): return this.needsARC(inner) // Recurse nullable
 			case UnknownNullable(inner): return this.needsARC(inner) // Recurse nullable
-			case Unknown(inner): return this.needsARC(inner.value) // Recurse nullable
+			case Unknown(inner): return this.needsARC(inner) // Recurse nullable
 			case _: return false // No for structs, primitives
 		}
 	}
