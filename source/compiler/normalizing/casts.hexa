@@ -46,7 +46,7 @@ class CastInserter {
 		return this.niceProject
 	}
 
-	fun typeOf(e: Expression): Type? {
+	fun typeOf(e: Expression): NiceType? {
 		if e == null {
 			return null
 		}
@@ -73,7 +73,7 @@ class CastInserter {
 		}
 	}
 
-	fun isFat(t: Type?): Bool {
+	fun isFat(t: NiceType?): Bool {
 		if t == null {
 			return false
 		}
@@ -82,12 +82,12 @@ class CastInserter {
 			case Function(_, _, _): return true
 			case Nullable(inner): return this.isFat(inner)
 			case UnknownNullable(inner): return this.isFat(inner)
-			case Unknown(inner): return this.isFat(inner.value)
+			case Unknown(inner): return this.isFat(inner)
 			case _: return false
 		}
 	}
 
-	fun isNullable(t: Type?): Bool {
+	fun isNullable(t: NiceType?): Bool {
 		if t == null {
 			return false
 		}
@@ -99,23 +99,12 @@ class CastInserter {
 		}
 	}
 
-	fun isScalarName(t: Type?): Bool {
-		if t == null {
-			return false
-		}
-
-		switch Type.unwrapNullable(t) {
-			case ClassInstance(c, _):
-				return c.name == 'Int' or c.name == 'Int8' or c.name == 'Int16' or c.name == 'Int32' or c.name == 'Int64' or c.name == 'UInt8' or c.name == 'UInt16' or c.name == 'UInt32' or c.name == 'UInt64' or c.name == 'Float' or c.name == 'Float32' or c.name == 'Float64' or c.name == 'Number'
-			case Class(c):
-				return c.name == 'Int' or c.name == 'Float' or c.name == 'Bool' or c.name == 'Number'
-			case _:
-				return false
-		}
+	fun isScalarName(t: NiceType?): Bool {
+		return NiceType.isScalar(t)
 	}
 
-	fun kindOf(from: Type?, to: Type?): ImplicitCastKind {
-		let typer = this.niceProject.typer
+	fun kindOf(from: NiceType?, to: NiceType?): ImplicitCastKind {
+		let typer = this.niceProject
 
 		if to == typer.typeAny {
 			return ImplicitCastKind.ToAny
@@ -133,9 +122,9 @@ class CastInserter {
 			return ImplicitCastKind.Numeric
 		}
 
-		switch Type.unwrapNullable(from) {
+		switch NiceType.unwrapNullable(from) {
 			case ClassInstance(a, _):
-				switch Type.unwrapNullable(to) {
+				switch NiceType.unwrapNullable(to) {
 					case ClassInstance(b, _):
 						if a.name == b.name {
 							return ImplicitCastKind.ToNullable
@@ -161,7 +150,7 @@ class CastInserter {
 		}
 	}
 
-	fun wrapArg(arg: Expression, to: Type?): Expression {
+	fun wrapArg(arg: Expression, to: NiceType?): Expression {
 		if to == null {
 			this.skippedUnknown++
 			return arg
@@ -186,7 +175,7 @@ class CastInserter {
 			return arg
 		}
 
-		if from == to {
+		if NiceType.equals(from, to) {
 			this.skippedIdentity++
 			return arg
 		}
@@ -200,31 +189,8 @@ class CastInserter {
 		return Expression.ImplicitCast(arg, this.kindOf(from, to), to)
 	}
 
-	fun isAnyPrintedShape(t: Type?): Bool {
-		if t == null {
-			return false
-		}
-
-		if t == this.niceProject.typer.typeAny {
-			return true
-		}
-
-		switch Type.unwrapNullable(t) {
-			case ClassInstance(c, _):
-				if c.kind == ClassKind.Interface {
-					return true
-				}
-				return c.name == null
-			case Struct(_, _):
-				return true
-			case Unknown(inner):
-				if inner.value == null {
-					return true
-				}
-				return this.isAnyPrintedShape(inner.value)
-			case _:
-				return false
-		}
+	fun isAnyPrintedShape(t: NiceType?): Bool {
+		return NiceType.printsAsAny(t)
 	}
 
 	fun skipArgCasts(callee: Expression): Bool {
@@ -238,7 +204,7 @@ class CastInserter {
 		}
 	}
 
-	fun wrapArgs(func: Expression, args: [Expression], expects: [Type]?): [Expression] {
+	fun wrapArgs(func: Expression, args: [Expression], expects: [NiceType]?): [Expression] {
 		if expects == null {
 			return args
 		}
@@ -248,7 +214,7 @@ class CastInserter {
 			return args
 		}
 
-		let exp: [Type] = expects as![Type]
+		let exp: [NiceType] = expects as![NiceType]
 		let out: [Expression] = []
 		var i = 0
 
@@ -373,7 +339,7 @@ class CastInserter {
 		return out
 	}
 
-	fun noteCall(expects: [Type]?, argCount: Int) {
+	fun noteCall(expects: [NiceType]?, argCount: Int) {
 		this.calls++
 
 		if let exp = expects {
