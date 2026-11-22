@@ -29,7 +29,7 @@ class ReflectLowerer {
 	// Active rest while rewriting a function body — `for/in`, `.length`, `[i]` lower
 	// to `$nrest` / `$rest` (genC emits those params from the Rest type).
 	var restName String? = null
-	var restElem Type? = null
+	var restElem NiceType? = null
 	var restLoopId Int = 0
 	/// Lean trace: census + SKIP/LOWERED/KEPT + REFLECT-MISS + summary.
 	/// Verbose walk (ENTER-FN/VISIT/BLOCK-LEN) removed Oct 2026 after the
@@ -148,8 +148,8 @@ class ReflectLowerer {
 	/// True for the dynamic Any shape that genC routes via reflection.
 	/// Narrow on purpose for the trial: exact typeAny only, erased and
 	/// generic shapes join once the first real Any lowering lands.
-	fun isAnyType(t: Type): Bool {
-		return t == niceProject.typer.typeAny
+	fun isAnyType(t: NiceType): Bool {
+		return NiceType.isBuiltin(t, NiceBuiltin.Any)
 	}
 
 	/// True for an Any-typed expression. Consults the Nice expressionType
@@ -194,7 +194,7 @@ class ReflectLowerer {
 
 	/// Declared type of an expression receiver (expressionType map first,
 	/// then the payloads the normalizer keeps on Ident/This).
-	fun receiverTypeOf(e: Expression): Type? {
+	fun receiverTypeOf(e: Expression): NiceType? {
 		if let t = niceProject.expressionType.get(e) {
 			return t
 		}
@@ -212,7 +212,7 @@ class ReflectLowerer {
 	}
 
 	/// Class payload of a class-instance type, null otherwise.
-	fun classKindOf(t: Type): ClassType? {
+	fun classKindOf(t: NiceType): NiceClass? {
 		switch t {
 			case ClassInstance(kind, generic):
 				return kind
@@ -227,7 +227,7 @@ class ReflectLowerer {
 		switch e {
 			case Dot(base, name, _):
 				if let t = receiverTypeOf(base) {
-					if let kind = classKindOf(Type.unwrapNullable(t)) {
+					if let kind = classKindOf(NiceType.unwrapNullable(t)) {
 						if isPropertyOf(kind.name, name) {
 							return name
 						}
@@ -239,7 +239,7 @@ class ReflectLowerer {
 	}
 
 	/// Read lowering: `obj.prop` → `obj.get_prop()` (virtual, like any method).
-	fun lowerPropertyRead(e: Expression, name: String, result: Type?): Expression {
+	fun lowerPropertyRead(e: Expression, name: String, result: NiceType?): Expression {
 		let base = switch e {
 			case Dot(b, _, _): rewriteExpr(b)
 			case _: rewriteExpr(e)
@@ -250,13 +250,13 @@ class ReflectLowerer {
 	}
 
 	/// Write lowering: `obj.prop = v` → `obj.set_prop(v)`.
-	fun lowerPropertyWrite(e: Expression, name: String, value: Expression, propType: Type?): Statement {
+	fun lowerPropertyWrite(e: Expression, name: String, value: Expression, propType: NiceType?): Statement {
 		let base = switch e {
 			case Dot(b, _, _): rewriteExpr(b)
 			case _: rewriteExpr(e)
 		}
 		let setter = Expression.Dot(base, 'set_' + name, null)
-		let expects: [Type] = []
+		let expects: [NiceType] = []
 
 		if let t = propType {
 			expects.push(t)
@@ -385,7 +385,7 @@ class ReflectLowerer {
 
 	/// Declared type behind an assign target. Ident carries it, Dot carries
 	/// the member type as result. Null when untyped, caller skips those.
-	fun targetTypeOf(e: Expression): Type? {
+	fun targetTypeOf(e: Expression): NiceType? {
 		switch e {
 			case Ident(_, dataType):
 				return dataType
@@ -400,7 +400,7 @@ class ReflectLowerer {
 
 	/// True for function-typed values. Those stay fat pairs in genC, never
 	/// raw arithmetic, so the trial lowering leaves them alone.
-	fun isFatFunctionType(t: Type): Bool {
+	fun isFatFunctionType(t: NiceType): Bool {
 		switch t {
 			case Function(_, _, _):
 				return true
@@ -449,10 +449,8 @@ class ReflectLowerer {
 
 	/// Rewrites one var or const initializer expression
 	fun rewriteVarInit(s: Statement): Statement { switch s {
-			case Var(name, expr, dataType):
-				return Statement.Var(name, rewriteExpr(expr), dataType)
-			case Const(name, expr, dataType):
-				return Statement.Const(name, rewriteExpr(expr), dataType)
+			case Var(name, expr, dataType, isConst):
+				return Statement.Var(name, rewriteExpr(expr), dataType, isConst)
 			case _:
 				return s
 		} }
@@ -533,10 +531,6 @@ class ReflectLowerer {
 							if expr != null {
 								assigns.push(Statement.Assign(Expression.Dot(Expression.This(cls.classType), name, dataType), expr, null))
 							}
-						case Const(name, expr, dataType):
-							if expr != null {
-								assigns.push(Statement.Assign(Expression.Dot(Expression.This(cls.classType), name, dataType), expr, null))
-							}
 						case _:
 					} }
 
@@ -570,13 +564,9 @@ class ReflectLowerer {
 								cls.methods[ci] = rebuilt
 
 								for vi in cls.vars.length { switch cls.vars[vi] {
-										case Var(vname, vexpr, vtype):
+										case Var(vname, vexpr, vtype, visConst):
 											if vexpr != null {
-												cls.vars[vi] = Statement.Var(vname, null, vtype)
-											}
-										case Const(vname, vexpr, vtype):
-											if vexpr != null {
-												cls.vars[vi] = Statement.Const(vname, null, vtype)
+												cls.vars[vi] = Statement.Var(vname, null, vtype, visConst)
 											}
 										case _:
 									} }
@@ -593,7 +583,7 @@ class ReflectLowerer {
 			case Function(name, body, args, defaults, funcType, variadic, isAsync):
 				// Hexa rest detection: last arg is `Rest(element, native:false)`.
 				var savedName String? = restName
-				var savedElem Type? = restElem
+				var savedElem NiceType? = restElem
 				// Defaults run at call-site with no rest scope; never lower them.
 				restName = null
 				restElem = null
@@ -678,12 +668,10 @@ class ReflectLowerer {
 				}
 
 				return Statement.Call(rewriteExpr(e), rewriteExprList(args), expects, kind)
-			case Var(name, expr, dataType):
-				return Statement.Var(name, rewriteExpr(expr), dataType)
-			case Const(name, expr, dataType):
-				return Statement.Const(name, rewriteExpr(expr), dataType)
+			case Var(name, expr, dataType, isConst):
+				return Statement.Var(name, rewriteExpr(expr), dataType, isConst)
 			case Function(name, body, args, defaults, funcType, variadic, isAsync):
-				return Statement.Var(name, rewriteFnValue(body, args, defaults, funcType, variadic, isAsync, name), funcType)
+				return Statement.Var(name, rewriteFnValue(body, args, defaults, funcType, variadic, isAsync, name), funcType, false)
 			case Return(e):
 				return Statement.Return(rewriteExpr(e))
 			case If(econd, eif, eelse):
@@ -747,8 +735,8 @@ class ReflectLowerer {
 								let loopId = restLoopId++
 								let itName = '$it' + (loopId)
 								let finishName = '$at' + (loopId)
-								let intT = niceProject.typer.typeInt
-								let boolT = niceProject.typer.typeBool
+								let intT = niceProject.typeInt
+								let boolT = niceProject.typeBool
 								let countIdent = Expression.Ident('$nrest', intT)
 								let ptrIdent = Expression.Ident('$rest', Type.Rest(elem, false))
 								// Rewrite body once (nested rest uses inner rest after save/restore).
@@ -769,12 +757,12 @@ class ReflectLowerer {
 									// empty loop bodies) — never use + for IR lists.
 									let innerRev: [Statement] = [
 										Statement.Decrement(Expression.Ident(itName, intT)),
-										Statement.Var(name, Expression.Index(ptrIdent, Expression.Ident(itName, intT), elem), elem)
+										Statement.Var(name, Expression.Index(ptrIdent, Expression.Ident(itName, intT), elem), elem, false)
 									]
 
 									for s in bodyEls { innerRev.push(s) }
 									let out: [Statement] = [
-										Statement.Var(itName, countIdent, intT),
+										Statement.Var(itName, countIdent, intT, false),
 										Statement.While(
 											Expression.Binop(Expression.Ident(itName, intT), Token.Greater, Expression.Int(0), boolT),
 											Statement.Block(innerRev),
@@ -785,13 +773,13 @@ class ReflectLowerer {
 								}
 								// NOTE list built with push (see above) — `[a] + [b]`
 								// is string coercion under the js runtime.
-								let inner: [Statement] = [Statement.Var(name, Expression.Index(ptrIdent, Expression.Ident(itName, intT), elem), elem)]
+								let inner: [Statement] = [Statement.Var(name, Expression.Index(ptrIdent, Expression.Ident(itName, intT), elem), elem, false)]
 								inner.push(Statement.Increment(Expression.Ident(itName, intT)))
 
 								for s in bodyEls { inner.push(s) }
 								let out: [Statement] = [
-									Statement.Var(itName, Expression.Int(0), intT),
-									Statement.Var(finishName, countIdent, intT),
+									Statement.Var(itName, Expression.Int(0), intT, false),
+									Statement.Var(finishName, countIdent, intT, false),
 									Statement.While(
 										Expression.Binop(Expression.Ident(itName, intT), Token.Less, Expression.Ident(finishName, intT), boolT),
 										Statement.Block(inner),
@@ -851,10 +839,8 @@ class ReflectLowerer {
 				return Statement.PlainSwitch(rewriteExpr(expr), newCases, newStatements)
 			case SuperConstructor(args):
 				return Statement.SuperConstructor(rewriteExprList(args))
-			case RefInc(name):
-				return Statement.RefInc(rewriteExprList(name))
-			case DeferRefDec(name):
-				return Statement.DeferRefDec(rewriteExprList(name))
+			case RefInc(_) | DeferRefDec(_):
+				return s
 			case Continue | Break:
 				return s
 			case _:
@@ -867,9 +853,9 @@ class ReflectLowerer {
 
 	/// Nested named function value, body rewritten in place, no lifting here.
 	/// Lifting stays owned by ClosureLifter which runs after this pass.
-	fun rewriteFnValue(body: Statement, args: [String], defaults: [Expression], funcType: Type, variadic: VariadicKind, isAsync: Bool, selfName: String? = null): Expression {
+	fun rewriteFnValue(body: Statement, args: [String], defaults: [Expression], funcType: NiceType, variadic: VariadicKind, isAsync: Bool, selfName: String? = null): Expression {
 		var savedName String? = restName
-		var savedElem Type? = restElem
+		var savedElem NiceType? = restElem
 		// Defaults never see inner rest (call-site scope).
 		restName = null
 		restElem = null
@@ -941,12 +927,12 @@ class ReflectLowerer {
 		if not isSimpleElvisLhs(na) {
 			return Expression.Elvis(na as!Node, nb as!Node)
 		}
-		var resT Type? = niceProject.expressionType.get(orig)
+		var resT NiceType? = niceProject.expressionType.get(orig)
 
 		if resT == null {
 			resT = niceProject.expressionType.get(b)
 		}
-		var lhsT Type? = niceProject.expressionType.get(a)
+		var lhsT NiceType? = niceProject.expressionType.get(a)
 
 		if lhsT == null { switch na {
 				case Ident(_, dt): lhsT = dt
@@ -958,7 +944,7 @@ class ReflectLowerer {
 			if isFatFunctionType(lt) or isFatFunctionType(rt) {
 				return Expression.Elvis(na as!Node, nb as!Node)
 			}
-			let boolT = niceProject.typer.typeBool
+			let boolT = niceProject.typeBool
 			let cond = Expression.Binop(na, Token.Unequal, Expression.Null(lt), boolT)
 			// Both branches convert toward the result (reuses the tested
 			// converter arms, incl. Nullable unwrap + Any boxing) so the
@@ -977,7 +963,6 @@ class ReflectLowerer {
 			case Block(_): return 'Block'
 			case Call(_, _, _, _): return 'Call'
 			case Var(_, _, _): return 'Var'
-			case Const(_, _, _): return 'Const'
 			case Function(_, _, _, _, _, _, _): return 'Function'
 			case Return(_): return 'Return'
 			case If(_, _, _): return 'If'
@@ -1034,7 +1019,6 @@ class ReflectLowerer {
 			case EnumParameter(_, _): return 'EnumParameter'
 			case Underscore: return 'Underscore'
 			case Spread(_): return 'Spread'
-			case CapturedVar(_, _): return 'CapturedVar'
 			case StringConcatenation(_, _): return 'StringConcatenation'
 			case StringIndex(_, _, _): return 'StringIndex'
 			case NativeOperator(_, _, _, _, _): return 'NativeOperator'
@@ -1068,7 +1052,7 @@ class ReflectLowerer {
 					switch unwrapParen(expr) {
 						case Ident(oname, _):
 							if oname == rn, name == 'length' {
-								return Expression.Ident('$nrest', niceProject.typer.typeInt)
+								return Expression.Ident('$nrest', niceProject.typeInt)
 							}
 					}
 				}
@@ -1096,12 +1080,12 @@ class ReflectLowerer {
 								if not isPureRestIndex(newIdx) {
 									throw 'Rest impure index needs temp hoisting (use pure index or for/in)'
 								}
-								let countIdent = Expression.Ident('$nrest', niceProject.typer.typeInt)
 								let ptrIdent = Expression.Ident('$rest', Type.Rest(elem, false))
-								let cond = Expression.Binop(newIdx, Token.Less, countIdent, niceProject.typer.typeBool)
+								let countIdent = Expression.Ident('$nrest', niceProject.typeInt)
+								let cond = Expression.Binop(newIdx, Token.Less, countIdent, niceProject.typeBool)
 								let direct = Expression.Index(ptrIdent, clonePureExpr(newIdx), elem)
-								let nullExpr = Expression.Null(Type.Nullable(elem))
-								return Expression.If(cond, direct, nullExpr, Type.Nullable(elem))
+								let nullExpr = Expression.Null(NiceType.Nullable(elem))
+								return Expression.If(cond, direct, nullExpr, NiceType.Nullable(elem))
 							}
 					}
 				}
@@ -1114,7 +1098,7 @@ class ReflectLowerer {
 				// prints `String_$stringAt_(s, i)` with raw args (no conversion).
 				let s2 = rewriteExpr(expr)
 				let i2 = rewriteExpr(index)
-				var stringClass Type = niceProject.typer.typeString
+				var stringClass NiceType = niceProject.typeString
 
 				for c in niceProject.classes {
 					if c.name == 'String' { stringClass = c.classType }
@@ -1217,7 +1201,7 @@ class ReflectLowerer {
 				// to `$nrest`/`$rest` (M1 `args_` undeclared).
 				// Defaults run at call-site; rewrite them with no rest scope.
 				var savedFnName String? = restName
-				var savedFnElem Type? = restElem
+				var savedFnElem NiceType? = restElem
 				restName = null
 				restElem = null
 				let earlyFnDefaults = rewriteExprList(defaults)
@@ -1245,7 +1229,7 @@ class ReflectLowerer {
 				// Same rest context for `=>` arrows (see above).
 				// Defaults never see rest scope.
 				var savedArName String? = restName
-				var savedArElem Type? = restElem
+				var savedArElem NiceType? = restElem
 				restName = null
 				restElem = null
 				let earlyArDefaults = rewriteExprList(defaults)
@@ -1394,8 +1378,6 @@ class ReflectLowerer {
 			case This(_):
 				return false
 			case Ident(n, _):
-				return n == name
-			case CapturedVar(n, _):
 				return n == name
 			case Parenthesis(inner):
 				return exprHasIdent(inner, name)
@@ -1547,8 +1529,6 @@ class ReflectLowerer {
 				return exprHasIdent(t, name) or exprHasIdent(v, name)
 			case Var(_, init, _):
 				return exprHasIdent(init, name)
-			case Const(_, init, _):
-				return exprHasIdent(init, name)
 			case Call(callee, args, _, _):
 				if exprHasIdent(callee, name) {
 					return true
@@ -1647,21 +1627,7 @@ class ReflectLowerer {
 				}
 
 				return false
-			case RefInc(list):
-				for x in list {
-					if exprHasIdent(x, name) {
-						return true
-					}
-				}
-
-				return false
-			case DeferRefDec(list):
-				for x in list {
-					if exprHasIdent(x, name) {
-						return true
-					}
-				}
-
+			case RefInc(_) | DeferRefDec(_):
 				return false
 			case Continue | Break:
 				return false
@@ -1770,8 +1736,6 @@ class ReflectLowerer {
 				scanExpr(v, args, row, callerIdx, false)
 			case Var(_, init, _):
 				scanExpr(init, args, row, callerIdx, false)
-			case Const(_, init, _):
-				scanExpr(init, args, row, callerIdx, false)
 			case Call(callee, cargs, _, _):
 				scanCallArgs(callee, cargs, args, row, callerIdx)
 
@@ -1838,14 +1802,7 @@ class ReflectLowerer {
 				for a in cargs {
 					scanExpr(a, args, row, callerIdx, false)
 				}
-			case RefInc(list):
-				for x in list {
-					scanExpr(x, args, row, callerIdx, false)
-				}
-			case DeferRefDec(list):
-				for x in list {
-					scanExpr(x, args, row, callerIdx, false)
-				}
+			case RefInc(_) | DeferRefDec(_):
 			case Continue | Break:
 			case _:
 				traceLog('REFLECT-ESCAPE-MISS stmt ' + kindOfStmt(s))
@@ -1871,12 +1828,6 @@ class ReflectLowerer {
 
 		switch e {
 			case Ident(n, _):
-				for k in args.length {
-					if not row[k], n == args[k] {
-						row[k] = true
-					}
-				}
-			case CapturedVar(n, _):
 				for k in args.length {
 					if not row[k], n == args[k] {
 						row[k] = true
@@ -2072,8 +2023,6 @@ class ReflectLowerer {
 		switch e {
 			case Ident(m, _):
 				return true
-			case CapturedVar(m, _):
-				return true
 			case Parenthesis(inner):
 				return exprNestedCallsOk(inner, n)
 			case Call(callee, args, _, _, _):
@@ -2097,8 +2046,6 @@ class ReflectLowerer {
 
 		switch e {
 			case Ident(m, _):
-				return m != n
-			case CapturedVar(m, _):
 				return m != n
 			case Call(callee, args, _, _, _):
 				return callUsesOk(callee, args, n)
@@ -2248,12 +2195,6 @@ class ReflectLowerer {
 					collectNewVarsInStmt(e, out)
 				}
 			case Var(n, init, _):
-				if isNewInit(init) {
-					out.push(n)
-				}
-
-				collectNewVarsInExpr(init, out)
-			case Const(n, init, _):
 				if isNewInit(init) {
 					out.push(n)
 				}
