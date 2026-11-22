@@ -105,7 +105,7 @@ class ClosureLifter {
 	var hoisted: [Statement] = []
 	var id Int = 0
 	/// `this` type seen during the current `collect` walk
-	var foundThis: Type = null as!Type
+	var foundThis: NiceType = null as!NiceType
 	// Active lift ids (stack): `UNRENAMED` attributes to the innermost body
 	// being rewritten, not the max id (nested lifts bump `id`).
 	let liftIdStack: [Int] = []
@@ -131,9 +131,9 @@ class ClosureLifter {
 	// a `Dot(envT$N, name)` inside a closure that captured it).
 	var cellOf: [String : Expression] = [:]
 	// Names whose DECLARATION lives in the body currently being rewritten.
-	var cellOwners: [String : Type] = [:]
+	var cellOwners: [String : NiceType] = [:]
 	var cellOwnerClassOf: [String : String] = [:]
-	var cellOwnerValueType: [String : Type] = [:]
+	var cellOwnerValueType: [String : NiceType] = [:]
 	// Monotonic id for the synthesized `Cell$N` classes.
 	var cellId: Int = 0
 
@@ -154,10 +154,8 @@ class ClosureLifter {
 
 		for v in niceProject.globalVars {
 			switch v {
-				case Var(name, _, _):
-					markGlobal(name, 'globalVar')
-				case Const(name, _, _):
-					markGlobal(name, 'globalConst')
+				case Var(name, _, _, isConst):
+					markGlobal(name, isConst ? 'globalConst' : 'globalVar')
 				case _:
 			}
 		}
@@ -188,7 +186,7 @@ class ClosureLifter {
 
 		// Externals (`declare fun/let`) are not in the Nice lists but are
 		// referenced by their plain names — the typer knows them all
-		for name in niceProject.typer.project.globals.keys() {
+		for name in niceProject.globalNames {
 			markGlobal(name, 'typerGlobal')
 		}
 
@@ -288,8 +286,6 @@ class ClosureLifter {
 					markGlobal(name, source)
 				case Var(name, _, _):
 					markGlobal(name, source)
-				case Const(name, _, _):
-					markGlobal(name, source)
 				case _:
 			}
 		}
@@ -379,9 +375,9 @@ class ClosureLifter {
 				let savedCellOwnerValueType = cellOwnerValueType
 				let freshRenames: [String : Expression] = [:]
 				let freshCellOf: [String : Expression] = [:]
-				let freshOwners: [String : Type] = [:]
+				let freshOwners: [String : NiceType] = [:]
 				let freshOwnerClass: [String : String] = [:]
-				let freshOwnerValue: [String : Type] = [:]
+				let freshOwnerValue: [String : NiceType] = [:]
 				renames = freshRenames
 				cellOf = freshCellOf
 				cellOwners = freshOwners
@@ -490,7 +486,7 @@ class ClosureLifter {
 			case Call(e, args, expects, kind):
 				let newCallee = rewriteExpr(e)
 				return Statement.Call(newCallee, rewriteExprList(args), expects, closureCallKind(newCallee, kind))
-			case Var(name, expr, dataType):
+			case Var(name, expr, dataType, isConst):
 				// Capture by reference: the binding owns a heap cell, so the
 				// declaration becomes `var name = Cell$N(); name.value = init`
 				// and every read/write elsewhere goes through `.value`.
@@ -499,29 +495,19 @@ class ClosureLifter {
 				if let cellType = cellOwners.get(name) {
 					let className = cellOwnerClassOf.get(name) ?? ''
 					let valueType = cellOwnerValueType.get(name) ?? dataType
-					let alloc = Statement.Var(name, Expression.New(Expression.Ident(className, null), [], cellType), cellType)
+					let alloc = Statement.Var(name, Expression.New(Expression.Ident(className, null), [], cellType), cellType, isConst)
 					let store = Statement.Assign(Expression.Dot(Expression.Ident(name, cellType), 'value', valueType), rewriteExpr(expr), valueType)
 					return Statement.Statements([alloc, store])
 				}
 
-				return Statement.Var(name, rewriteExpr(expr), dataType)
-			case Const(name, expr, dataType):
-				if let cellType = cellOwners.get(name) {
-					let className = cellOwnerClassOf.get(name) ?? ''
-					let valueType = cellOwnerValueType.get(name) ?? dataType
-					let alloc = Statement.Const(name, Expression.New(Expression.Ident(className, null), [], cellType), cellType)
-					let store = Statement.Assign(Expression.Dot(Expression.Ident(name, cellType), 'value', valueType), rewriteExpr(expr), valueType)
-					return Statement.Statements([alloc, store])
-				}
-
-				return Statement.Const(name, rewriteExpr(expr), dataType)
+				return Statement.Var(name, rewriteExpr(expr), dataType, isConst)
 			case Function(name, body, args, defaults, funcType, variadic, isAsync):
 				// Nested named function — lift like a closure and bind its name
 				// NOTE a DECLARATION (`Var`), not an assignment: the lifted
 				// `closure$N` value must introduce the local or the C output
 				// references an undeclared identifier
 				let lifted = liftClosure(body, args, defaults, funcType, variadic, isAsync, name)
-				return Statement.Var(name, lifted, funcType)
+				return Statement.Var(name, lifted, funcType, false)
 			case Return(e):
 				return Statement.Return(rewriteExpr(e))
 			case If(econd, eif, eelse):
@@ -596,10 +582,8 @@ class ClosureLifter {
 				return Statement.PlainSwitch(rewriteExpr(expr), newCases, newStatements)
 			case SuperConstructor(args):
 				return Statement.SuperConstructor(rewriteExprList(args))
-			case RefInc(name):
-				return Statement.RefInc(rewriteExprList(name))
-			case DeferRefDec(name):
-				return Statement.DeferRefDec(rewriteExprList(name))
+			case RefInc(_) | DeferRefDec(_):
+				return s
 				// Leaves: nothing to rewrite (silent — no MISS noise)
 			case Continue | Break:
 				return s
@@ -725,25 +709,6 @@ class ClosureLifter {
 				return Expression.StringConcatenation(rewriteExpr(leftString), rewriteExpr(rightString))
 			case NativeOperator(kind, args, name, params, result):
 				return Expression.NativeOperator(kind, rewriteExprList(args), name, params, result)
-			case CapturedVar(name, dataType):
-				// Reserved F1.2 shape — nothing produces it yet, but handle
-				// like `Ident` so a future producer gets capture renames and
-				// no `REWRITE-MISS` noise.
-				if let replacement = renames.get(name) {
-					return replacement
-				}
-
-				if insideLift > 0, globals.get(name) == null, currentDeclared.get(name) == null {
-					var active = this.id
-
-					if liftIdStack.length > 0 {
-						active = liftIdStack[liftIdStack.length - 1]
-					}
-
-					traceLog('UNRENAMED      closure$' + active + ' `' + name + '` (CapturedVar)')
-				}
-
-				return e
 				// Leaves: nothing to rewrite (silent — no MISS noise)
 			case String(_): return e
 			case Int(_): return e
@@ -774,7 +739,7 @@ class ClosureLifter {
 	/// Type carried by a Nice expression (only the shapes the cell machinery
 	/// produces/consumes: a cell is `Ident` in its owner, `Dot(envT$N, …)`
 	/// inside a closure that captured it).
-	fun exprType(e: Expression): Type { switch e {
+	fun exprType(e: Expression): NiceType { switch e {
 			case Ident(_, t):
 				return t
 			case Dot(_, _, t):
@@ -782,7 +747,7 @@ class ClosureLifter {
 			case Parenthesis(inner):
 				return exprType(inner)
 			case _:
-				return niceProject.typer.typeAny
+				return niceProject.typeAny
 		} }
 
 	fun copyExprMap(src: [String : Expression]): [String : Expression] {
@@ -799,12 +764,12 @@ class ClosureLifter {
 
 	/// Installs the cell for `name` (one-field `Cell$N` class + scope renames)
 	/// and returns nothing — the caller owns the map save/restore.
-	fun cellify(name: String, valueType: Type) {
+	fun cellify(name: String, valueType: NiceType) {
 		this.cellId = this.cellId + 1
 		let className: String = 'Cell$' + this.cellId
-		let kind = new ClassType()
-		kind.name = className
 		kind.kind = ClassKind.Class
+		let nc = new NiceClass()
+		nc.name = className
 		// Fabricated node: only feeds decorator lookups (-> none), same trick
 		// as the `Env$N` synthesis above.
 		kind.parent = Node.Ident(className, null)
@@ -860,7 +825,7 @@ class ClosureLifter {
 	/// (in the function or in a closure) becomes a cell. Over-approximation
 	/// is safe — a false positive only costs one allocation.
 	fun beginCellScope(body: Statement, params: [String] = []) {
-		let locals: [String : Type] = [:]
+		let locals: [String : NiceType] = [:]
 
 		collectCellLocals(body, locals, false)
 
@@ -915,16 +880,12 @@ class ClosureLifter {
 
 	/// `Var`/`Const` names declared in this body's OWN scope (nested closure
 	/// locals belong to the closure, not here).
-	fun collectCellLocals(s: Statement, out: [String : Type], inside: Bool) { switch s {
+	fun collectCellLocals(s: Statement, out: [String : NiceType], inside: Bool) { switch s {
 			case Statements(els):
 				for el in els { collectCellLocals(el, out, inside) }
 			case Block(els):
 				for el in els { collectCellLocals(el, out, inside) }
 			case Var(name, expr, dataType):
-				collectCellLocalsExpr(expr, out)
-
-				if not inside { out.set(name, dataType) }
-			case Const(name, expr, dataType):
 				collectCellLocalsExpr(expr, out)
 
 				if not inside { out.set(name, dataType) }
@@ -976,14 +937,11 @@ class ClosureLifter {
 				collectCellLocalsExpr(e, out)
 			case SuperConstructor(args):
 				for a in args { collectCellLocalsExpr(a, out) }
-			case RefInc(names):
-				for n in names { collectCellLocalsExpr(n, out) }
-			case DeferRefDec(names):
-				for n in names { collectCellLocalsExpr(n, out) }
+			case RefInc(_) | DeferRefDec(_):
 			case _:
 		} }
 
-	fun collectCellLocalsExpr(e: Expression, out: [String : Type]) { switch e {
+	fun collectCellLocalsExpr(e: Expression, out: [String : NiceType]) { switch e {
 			case Function(_, body, _, defaults, _, _):
 				for d in defaults { collectCellLocalsExpr(d, out) }
 				collectCellLocals(body, out, true)
@@ -1072,8 +1030,6 @@ class ClosureLifter {
 				collectCellTarget(e, out)
 			case Var(_, expr, _):
 				collectCellMutatedExpr(expr, out)
-			case Const(_, expr, _):
-				collectCellMutatedExpr(expr, out)
 			case Function(_, body, _, defaults, _, _, _):
 				for d in defaults { collectCellMutatedExpr(d, out) }
 				collectCellMutated(body, out)
@@ -1112,10 +1068,7 @@ class ClosureLifter {
 				for st in statements { collectCellMutated(st, out) }
 			case SuperConstructor(args):
 				for a in args { collectCellMutatedExpr(a, out) }
-			case RefInc(names):
-				for n in names { collectCellMutatedExpr(n, out) }
-			case DeferRefDec(names):
-				for n in names { collectCellMutatedExpr(n, out) }
+			case RefInc(_) | DeferRefDec(_):
 			case _:
 		} }
 
@@ -1211,8 +1164,6 @@ class ClosureLifter {
 				for el in els { collectCellUses(el, out, inside) }
 			case Var(_, expr, _):
 				collectCellUsesExpr(expr, out, inside)
-			case Const(_, expr, _):
-				collectCellUsesExpr(expr, out, inside)
 			case Function(_, body, _, defaults, _, _, _):
 				for d in defaults { collectCellUsesExpr(d, out, true) }
 				collectCellUses(body, out, true)
@@ -1261,10 +1212,7 @@ class ClosureLifter {
 				for st in statements { collectCellUses(st, out, inside) }
 			case SuperConstructor(args):
 				for a in args { collectCellUsesExpr(a, out, inside) }
-			case RefInc(names):
-				for n in names { collectCellUsesExpr(n, out, inside) }
-			case DeferRefDec(names):
-				for n in names { collectCellUsesExpr(n, out, inside) }
+			case RefInc(_) | DeferRefDec(_):
 			case _:
 		} }
 
@@ -1341,8 +1289,6 @@ class ClosureLifter {
 				collectCellUsesExpr(b, out, inside)
 			case NativeOperator(_, args, _, _, _):
 				for a in args { collectCellUsesExpr(a, out, inside) }
-			case CapturedVar(name, _):
-				if inside { out.set(name, true) }
 			case _:
 		} }
 
@@ -1350,7 +1296,7 @@ class ClosureLifter {
 	/// function-name expression that replaces the closure value.
 	/// `selfName` (named nested functions) resolves to the lifted function
 	/// itself — self-recursion must not become a capture
-	fun liftClosure(body: Statement, args: [String], defaults: [Expression], funcType: Type, variadic: VariadicKind, isAsync: Bool, selfName: String? = null): Expression {
+	fun liftClosure(body: Statement, args: [String], defaults: [Expression], funcType: NiceType, variadic: VariadicKind, isAsync: Bool, selfName: String? = null): Expression {
 		this.id = this.id + 1
 		let id = this.id
 		traceLog('--- LIFT closure$' + id + ' args=' + args + ' self=' + (selfName ?? ''))
@@ -1364,7 +1310,7 @@ class ClosureLifter {
 		}
 
 		// Free-variable analysis over the closure body
-		let used: [String : Type] = [:]
+		let used: [String : NiceType] = [:]
 		let declared: [String : Bool] = [:]
 
 		for a in args {
@@ -1394,7 +1340,7 @@ class ClosureLifter {
 			declared.set(me, true)
 		}
 
-		foundThis = null as!Type
+		foundThis = null as!NiceType
 		collect(body, used, declared)
 
 		let captures: [String] = []
@@ -1416,7 +1362,7 @@ class ClosureLifter {
 		}
 
 		// `this` is captured as a pseudo-name
-		if foundThis != null as!Type {
+		if foundThis != null as!NiceType {
 			captures.push('this')
 		}
 
@@ -1432,12 +1378,12 @@ class ClosureLifter {
 		// global until F10 pair-boxing; S3c drops the global half). Pairs and
 		// direct IIFE calls use the local; recursion uses `$env`.
 		let envLocalName = 'closureEnvL$' + id
-		var envInstance: Type? = null
+		var envInstance: NiceType? = null
 
 		if captures.length > 0 {
-			let kind = new ClassType()
-			kind.name = envClassName
 			kind.kind = ClassKind.Class
+			let nc = new NiceClass()
+			nc.name = envClassName
 			// Fabricated node: only feeds decorator lookups (-> none) and
 			// never reaches diagnostics. User code cannot contain `$`, so no
 			// real node can collide with it
@@ -1468,7 +1414,7 @@ class ClosureLifter {
 
 			// `new () {}` — genC emits `$new_`/`$this_` from it; the empty
 			// body zero-inits via HEXA_NEW
-			nc.methods.push(Statement.Function('new', Statement.Block([]), [], [], Type.Function([], instanceType, false), VariadicKind.NotVariadic, false))
+			nc.methods.push(Statement.Function('new', Statement.Block([]), [], [], NiceType.Function([], instanceType, false), VariadicKind.NotVariadic, false))
 
 			for name in captures {
 				var ftype = used.get(name)
@@ -1483,7 +1429,7 @@ class ClosureLifter {
 				// dynamic-call wrap at use sites (`C2064`).
 				if ftype == null {
 					traceLog('UNTYPED-CAPTURE  closure$' + id + ' `' + name + '` (defaulting to Any)')
-					ftype = niceProject.typer.typeAny
+					ftype = niceProject.typeAny
 				}
 
 				// Capture by reference: the env holds the CELL object (shared
@@ -1509,11 +1455,11 @@ class ClosureLifter {
 
 			// The single global env slot + its allocation (runs at each
 			// creation-site execution, like the old per-name fills)
-			niceProject.globalVars.push(Statement.Var(envGlobalName, null, instanceType))
+			niceProject.globalVars.push(Statement.Var(envGlobalName, null, instanceType, false))
 			hoisted.push(Statement.Assign(Expression.Ident(envGlobalName, instanceType), Expression.New(Expression.Ident(envClassName, null), [], instanceType), instanceType))
 			// S3b per-instance local twin (same block scope as the owner;
 			// pairs + direct IIFE calls use it, recursion uses `$env`).
-			hoisted.push(Statement.Var(envLocalName, Expression.New(Expression.Ident(envClassName, null), [], instanceType), instanceType))
+			hoisted.push(Statement.Var(envLocalName, Expression.New(Expression.Ident(envClassName, null), [], instanceType), instanceType, false))
 			traceLog('ENV-CLASS      closure$' + id + ' -> `' + envClassName + '` fields=' + captures.length)
 			traceLog('ENV-LOCAL      closure$' + id + ' -> `' + envLocalName + '` (per-instance twin)')
 		}
@@ -1538,14 +1484,14 @@ class ClosureLifter {
 		}
 
 		if captures.length > 0 {
-			let envIdent = Expression.Ident(envGlobalName, envInstance as!Type)
-			let envLocalIdent = Expression.Ident(envLocalName, envInstance as!Type)
+			let envIdent = Expression.Ident(envGlobalName, envInstance as!NiceType)
+			let envLocalIdent = Expression.Ident(envLocalName, envInstance as!NiceType)
 			// S3a+S3b: body reads the fat `$env` param (via `envT$N` concrete
 			// cast — letter-leading so Dot prints `->`, not static `_`; `$`
 			// inside keeps user code from colliding), NOT the slots — fills
 			// target BOTH twins (global fallback for obj-elem/Any/dynamic +
 			// per-instance local for pairs/direct; S3c drops the global half).
-			let envTIdent = Expression.Ident('envT$' + id, envInstance as!Type)
+			let envTIdent = Expression.Ident('envT$' + id, envInstance as!NiceType)
 
 			for name in captures {
 				var ftype = used.get(name)
@@ -1558,7 +1504,7 @@ class ClosureLifter {
 				// uses and field declarations on one non-null type).
 				if ftype == null {
 					traceLog('UNTYPED-CAPTURE  closure$' + id + ' `' + name + '` (defaulting to Any)')
-					ftype = niceProject.typer.typeAny
+					ftype = niceProject.typeAny
 				}
 
 				// Capture by reference: the value type stays in `valueType`,
@@ -1615,9 +1561,9 @@ class ClosureLifter {
 		let outerCellOwners = cellOwners
 		let outerCellOwnerClassOf = cellOwnerClassOf
 		let outerCellOwnerValueType = cellOwnerValueType
-		let freshCellOwners: [String : Type] = [:]
+		let freshCellOwners: [String : NiceType] = [:]
 		let freshCellOwnerClass: [String : String] = [:]
-		let freshCellOwnerValue: [String : Type] = [:]
+		let freshCellOwnerValue: [String : NiceType] = [:]
 		cellOwners = freshCellOwners
 		cellOwnerClassOf = freshCellOwnerClass
 		cellOwnerValueType = freshCellOwnerValue
@@ -1664,10 +1610,10 @@ class ClosureLifter {
 		// callExpects (global/local instance arg matches with no conversion).
 		// Empty closures take an ignored `$env` too (uniform fat shape; env is
 		// nullptr/sentinel at their calls).
-		var envDataType: Type = niceProject.typer.typeAny
+		var envDataType: NiceType = niceProject.typeAny
 
 		if captures.length > 0 {
-			envDataType = envInstance as!Type
+			envDataType = envInstance as!NiceType
 		}
 		var origFargs: [FunctionArgument] = []
 		var origReturns: Type = niceProject.typer.typeAny
@@ -1679,23 +1625,23 @@ class ClosureLifter {
 				// no annotation) — default to `Any` so the fat impl, thin
 				// wrapper and all call sites keep a type (ARC `returnUnknown`
 				// tripwire stays zero; `Any` is guarded, never blind).
-				origReturns = fr ?? niceProject.typer.typeAny
+				origReturns = fr ?? niceProject.typeAny
 				origVariadic = fv
+			case _:
 		}
 		let fatArgs = ['$env']
 
 		for a in args {
 			fatArgs.push(a)
 		}
-		let fatFargs: [FunctionArgument] = []
-		let envFa = new FunctionArgument(withType: envDataType)
+		let fatFargs: [NiceFunctionArgument] = []
 		envFa.name = '$env'
 		fatFargs.push(envFa)
 
 		for fa in origFargs {
 			fatFargs.push(fa)
 		}
-		let fatFuncType = Type.Function(fatFargs, origReturns, origVariadic)
+		let fatFuncType = NiceType.Function(fatFargs, origReturns, origVariadic)
 
 		// S3a: cast `void* $env` to concrete `$envT` at the top of fat bodies
 		// with captures (empty bodies ignore `$env`; no cast needed).
@@ -1718,9 +1664,9 @@ class ClosureLifter {
 		let wrapCallArgs: [Expression] = []
 
 		if captures.length > 0 {
-			wrapCallArgs.push(Expression.Ident(envGlobalName, envInstance as!Type))
+			wrapCallArgs.push(Expression.Ident(envGlobalName, envInstance as!NiceType))
 		} else {
-			wrapCallArgs.push(Expression.Null(niceProject.typer.typeAny))
+			wrapCallArgs.push(Expression.Null(niceProject.typeAny))
 		}
 		// Hexa rest (`...x: T`) forwards via `Spread` so genC emits the
 		// caller's `($nrest_, $rest_)` pair with no copy (plain `Ident`
@@ -1735,7 +1681,7 @@ class ClosureLifter {
 		}
 
 		for i in args.length {
-			var atype: Type = niceProject.typer.typeAny
+			var atype: NiceType = niceProject.typeAny
 
 			if i < origFargs.length {
 				atype = origFargs[i].dataType
@@ -1779,7 +1725,7 @@ class ClosureLifter {
 	// (the C2065 `env->x = x_` wall). Names visible at this level
 	// (`declared`) or free above (`inner` miss) still propagate: enclosing
 	// closures capture them transitively (`out`-style callback captures).
-	fun mergeNestedUses(temp: [String : Type], used: [String : Type], declared: [String : Bool], inner: [String : Bool]) {
+	fun mergeNestedUses(temp: [String : NiceType], used: [String : NiceType], declared: [String : Bool], inner: [String : Bool]) {
 		for n in temp.keys() {
 			if declared.get(n) != null or inner.get(n) == null {
 				if used.get(n) == null {
@@ -1797,7 +1743,7 @@ class ClosureLifter {
 	// the OUTER scope — collect it BEFORE binding the new name. Otherwise
 	// `var x = x` (uniquified to `x_2 = x_1` today, same name without it)
 	// would SKIP the outer capture.
-	fun collect(s: Statement, used: [String : Type], declared: [String : Bool]) { switch s {
+	fun collect(s: Statement, used: [String : NiceType], declared: [String : Bool]) { switch s {
 			case Statements(els):
 				for el in els { collect(el, used, declared) }
 			case Block(els):
@@ -1807,9 +1753,6 @@ class ClosureLifter {
 
 				for arg in args { collectExpr(arg, used, declared) }
 			case Var(name, expr, _):
-				collectExpr(expr, used, declared)
-				declared.set(name, true)
-			case Const(name, expr, _):
 				collectExpr(expr, used, declared)
 				declared.set(name, true)
 			case Function(name, body, args, defaults, _, _, _):
@@ -1826,7 +1769,7 @@ class ClosureLifter {
 
 				for a in args { inner.set(a, true) }
 
-				let temp: [String : Type] = [:]
+				let temp: [String : NiceType] = [:]
 
 				collect(body, temp, inner)
 				mergeNestedUses(temp, used, declared, inner)
@@ -1894,10 +1837,7 @@ class ClosureLifter {
 				for st in statements { collect(st, used, declared) }
 			case SuperConstructor(args):
 				for arg in args { collectExpr(arg, used, declared) }
-			case RefInc(name):
-				for n in name { collectExpr(n, used, declared) }
-			case DeferRefDec(name):
-				for n in name { collectExpr(n, used, declared) }
+			case RefInc(_) | DeferRefDec(_):
 			case _:
 				// Leaves carry no idents — silence them so MISS stays signal
 				if s != null {
@@ -1915,7 +1855,6 @@ class ClosureLifter {
 			case Block(_): return 'Block'
 			case Call(_, _, _, _): return 'Call'
 			case Var(_, _, _): return 'Var'
-			case Const(_, _, _): return 'Const'
 			case Function(_, _, _, _, _, _, _): return 'Function'
 			case Return(_): return 'Return'
 			case If(_, _, _): return 'If'
@@ -1972,14 +1911,13 @@ class ClosureLifter {
 			case EnumParameter(_, _): return 'EnumParameter'
 			case Underscore: return 'Underscore'
 			case Spread(_): return 'Spread'
-			case CapturedVar(_, _): return 'CapturedVar'
 			case StringConcatenation(_, _): return 'StringConcatenation'
 			case StringIndex(_, _, _): return 'StringIndex'
 			case NativeOperator(_, _, _, _, _): return 'NativeOperator'
 			case _: return 'UnknownExpr'
 		} }
 
-	fun collectExpr(e: Expression, used: [String : Type], declared: [String : Bool]) { switch e {
+	fun collectExpr(e: Expression, used: [String : NiceType], declared: [String : Bool]) { switch e {
 			case Ident(name, dataType):
 				if used.get(name) == null {
 					used.set(name, dataType)
@@ -2064,7 +2002,7 @@ class ClosureLifter {
 
 				for a in args { inner.set(a, true) }
 
-				let temp: [String : Type] = [:]
+				let temp: [String : NiceType] = [:]
 
 				collect(body, temp, inner)
 				mergeNestedUses(temp, used, declared, inner)
@@ -2078,15 +2016,10 @@ class ClosureLifter {
 
 				for a in args { innerAr.set(a, true) }
 
-				let tempAr: [String : Type] = [:]
+				let tempAr: [String : NiceType] = [:]
 
 				collectExpr(expr, tempAr, innerAr)
 				mergeNestedUses(tempAr, used, declared, innerAr)
-			case CapturedVar(name, dataType):
-				// Reserved shape — treat like `Ident` for capture purposes.
-				if used.get(name) == null {
-					used.set(name, dataType)
-				}
 			case _:
 				// Leaves carry no idents — silence them so MISS stays signal
 				if e != null {
@@ -2177,8 +2110,6 @@ class ClosureLifter {
 		for s in list { switch s {
 				case Var(_, expr, _):
 					censusExpr(expr, 'var-init')
-				case Const(_, expr, _):
-					censusExpr(expr, 'var-init')
 			} }
 	}
 
@@ -2196,8 +2127,6 @@ class ClosureLifter {
 
 				for arg in args { censusExpr(arg, 'arg') }
 			case Var(_, expr, _):
-				censusExpr(expr, 'var-init')
-			case Const(_, expr, _):
 				censusExpr(expr, 'var-init')
 			case Function(_, body, _, _, _, _, _):
 				censusStmt(body)
@@ -2248,10 +2177,7 @@ class ClosureLifter {
 				for st in statements { censusStmt(st) }
 			case SuperConstructor(args):
 				for arg in args { censusExpr(arg, 'arg') }
-			case RefInc(names):
-				for n in names { censusExpr(n, 'arc') }
-			case DeferRefDec(names):
-				for n in names { censusExpr(n, 'arc') }
+			case RefInc(_) | DeferRefDec(_):
 			case _:
 				if s != null, kindOfStmt(s) != 'Continue', kindOfStmt(s) != 'Break', kindOfStmt(s) != 'UnknownStmt' {
 					traceLog('CENSUS-MISS stmt ' + kindOfStmt(s))
@@ -2338,8 +2264,6 @@ class ClosureLifter {
 				censusExpr(inner, 'enum')
 			case Spread(inner):
 				censusExpr(inner, 'spread')
-			case CapturedVar(name, _):
-				traceLog('CAPTUREDVAR-SEEN ' + name + ' in ' + where)
 			case StringConcatenation(l, r):
 				censusExpr(l, 'concat')
 				censusExpr(r, 'concat')
@@ -2458,7 +2382,7 @@ class ClosureLifter {
 				case Function(name, body, args, _, funcType, _, _):
 					if name != null, name.startsWith('closure$') {
 						// Existence set (reuse the pass's own walk)
-						let used: [String : Type] = [:]
+						let used: [String : NiceType] = [:]
 						let declaredAll: [String : Bool] = [:]
 
 						for a in args { declaredAll.set(a, true) }
@@ -2541,9 +2465,6 @@ class ClosureLifter {
 				// Order: the initializer sees the OUTER scope (H2's rule)
 				verifyExpr(expr, declaredAll, soFar, fn)
 				soFar.set(name, true)
-			case Const(name, expr, _):
-				verifyExpr(expr, declaredAll, soFar, fn)
-				soFar.set(name, true)
 			case Function(name, body, args, defaults, _, _, _):
 				// Defaults see the OUTER scope; the body sees outer + name/args
 				// in an isolated scope so inner params never leak outward.
@@ -2615,10 +2536,7 @@ class ClosureLifter {
 				for st in statements { verifyStmt(st, declaredAll, soFar, fn) }
 			case SuperConstructor(args):
 				for arg in args { verifyExpr(arg, declaredAll, soFar, fn) }
-			case RefInc(names):
-				for n in names { verifyExpr(n, declaredAll, soFar, fn) }
-			case DeferRefDec(names):
-				for n in names { verifyExpr(n, declaredAll, soFar, fn) }
+			case RefInc(_) | DeferRefDec(_):
 			case _:
 				if s != null, kindOfStmt(s) != 'Continue', kindOfStmt(s) != 'Break', kindOfStmt(s) != 'UnknownStmt' {
 					traceLog('VERIFY-MISS stmt ' + kindOfStmt(s))
@@ -2692,11 +2610,6 @@ class ClosureLifter {
 				verifyExpr(inner, declaredAll, soFar, fn)
 			case Spread(inner):
 				verifyExpr(inner, declaredAll, soFar, fn)
-			case CapturedVar(name, _):
-				// Reserved shape — a producer would resolve these to env
-				// fields; seeing one post-lift means the one-step lowering
-				// missed a capture.
-				traceLog('CAPTUREDVAR-SEEN ' + fn + ' `' + name + '`')
 			case StringConcatenation(l, r):
 				verifyExpr(l, declaredAll, soFar, fn)
 				verifyExpr(r, declaredAll, soFar, fn)
