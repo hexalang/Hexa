@@ -20,21 +20,6 @@
 /// `String` class, non-empty args), so output stays green while the new
 /// shape proves itself.
 ///
-/// Bundle 2: object-literal → `Any` bag. `{ k: v, ... }` in an `Any`
-/// position (`Var`/`Const`/`Assign`/`Return`/call args with `Any` target)
-/// becomes explicit `Any_objectNew_()` + per-field `Any_objectSet_()`
-/// statements hoisted into the owning list (closures pattern), with the
-/// owner rewritten to use the bag temp. Field exprs are evaluated once,
-/// in order, before the owner. Fat fields, missing declares, untyped and
-/// non-hoistable positions keep the genC fallback untouched.
-///
-/// Direction map (#6): this pass owns struct→bag (static shape→dynamic).
-/// The reverse — Any→struct (dynamic payload→static shape, genC
-/// `printAnyToStruct` helpers) — has NO lowering yet; it stays in genC
-/// until `Any`/bags become Nice classes (then bag reads become field
-/// reads and the helpers disappear). Same dependency gates #4 (struct /
-/// interface literal construction via `hexaNewBytes` + field `Assign`s —
-/// blocked on encoding generic `sizeOf<T>()` calls in Nice IR).
 ///
 /// Bundle 3: `Var(x, Null)` + conditional-`Assign` fusion. The `if let` /
 /// `guard let` state machine emits `Var(temp_N, Null)` + `If(c){x=v;…}`
@@ -49,8 +34,6 @@
 /// lifted closures (`closure$N` values, `Env$N` fills) and `$nrest`/`$rest`
 /// params — lowering here sees the final lifted bodies, while ARC still
 /// sees the lowered explicit calls and counts them via its standard
-/// `hexaMethodReturns` (+1 transfer for `String.from*`) path. Bag temps
-/// take the standard retaining path (balanced, leak-free).
 @final
 class ReflectPostLowerer {
 	var niceProject: NiceProject // The IR to mutate
@@ -80,13 +63,10 @@ class ReflectPostLowerer {
 	/// Parallel stack recording each binding's declared type (for the
 	/// `reassign-temp` WARN lines — problem-1 triage needs the temp's type
 	/// to tell scalar slots from ARC-managed ones). Report-only.
-	let typeStack: [[String : Type?]] = []
+	let typeStack: [[String : NiceType?]] = []
 	/// Enclosing function key for census lines (mirrors the escape census
 	/// `Class_$method` scheme loosely — `?` outside functions).
 	var currentFuncName String = '?'
-	/// Hoisted bag-build statements for the statement being rewritten.
-	/// Drained by `processStatementList` / `rewriteStmtHoisted` / function
-	/// bodies (closures pattern) — never held across statements.
 	let hoisted: [Statement] = []
 	var tempId Int = 0
 	/// False in positions with no owning list (global/static/instance
@@ -94,7 +74,7 @@ class ReflectPostLowerer {
 	var hoistable Bool = true
 	/// Declared return type of the function being rewritten (for the
 	/// `Return` lowering site). Null outside functions.
-	var currentReturn Type? = null
+	var currentReturn NiceType? = null
 
 	new (niceProject: NiceProject) {
 		this.niceProject = niceProject
@@ -173,7 +153,7 @@ class ReflectPostLowerer {
 
 		let m: [String : Bool] = [:]
 		constStack.push(m)
-		let tm: [String : Type?] = [:]
+		let tm: [String : NiceType?] = [:]
 		typeStack.push(tm)
 		return prev
 	}
@@ -192,7 +172,7 @@ class ReflectPostLowerer {
 	}
 
 	/// Records a `Var`/`Const` binding in the innermost census scope.
-	fun scopeBind(name: String, isConst: Bool, dataType: Type?) {
+	fun scopeBind(name: String, isConst: Bool, dataType: NiceType?) {
 		if constStack.length > 0 {
 			constStack[constStack.length - 1].set(name, isConst)
 		}
@@ -218,7 +198,7 @@ class ReflectPostLowerer {
 	}
 
 	/// Innermost-first type lookup (mirrors `scopeLookupConst`).
-	fun scopeLookupType(name: String): Type? {
+	fun scopeLookupType(name: String): NiceType? {
 		var i = typeStack.length - 1
 
 		while i >= 0 {
@@ -244,7 +224,7 @@ class ReflectPostLowerer {
 					var tname = 'null'
 
 					if let tt = scopeLookupType(name) {
-						tname = Type.stringify(tt)
+						tname = NiceType.stringify(tt)
 					}
 
 					traceLog('REFLECT-POST-ARC-WARN reassign-temp ' + name + ' type=' + tname + ' in ' + currentFuncName)
@@ -292,18 +272,13 @@ class ReflectPostLowerer {
 
 	/// Rewrites one var or const initializer expression
 	fun rewriteVarInit(s: Statement): Statement { switch s {
-			case Var(name, expr, dataType):
-				return Statement.Var(name, rewriteExpr(expr), dataType)
-			case Const(name, expr, dataType):
-				return Statement.Const(name, rewriteExpr(expr), dataType)
+			case Var(name, expr, dataType, isConst):
+				return Statement.Var(name, rewriteExpr(expr), dataType, isConst)
 			case _:
 				return s
 		} }
 
 	/// Rewrites the body of a top-level function or method statement.
-	/// Owns the hoisting scope and the census scope: bag builds drain
-	/// into the body, `Var`/`Const` bindings are visible to the assign
-	/// audit below.
 	fun rewriteFnStmt(s: Statement): Statement { switch s {
 			case Function(name, body, args, defaults, funcType, variadic, isAsync):
 				let savedHoisted = drainHoisted()
@@ -335,7 +310,7 @@ class ReflectPostLowerer {
 
 	/// Declared return type behind a function type (for the `Return`
 	/// lowering site). Null when untyped — caller keeps the fallback.
-	fun returnTypeOf(funcType: Type?): Type? { switch funcType {
+	fun returnTypeOf(funcType: NiceType?): NiceType? { switch funcType {
 			case Function(_, returns, _):
 				return returns
 			case _:
@@ -393,7 +368,7 @@ class ReflectPostLowerer {
 	/// Result type carried by a `Dot` callee (`recv.toString` claims
 	/// `String`), used as the lowered static-call result in statement
 	/// position (which carries no result of its own).
-	fun dotResultOf(callee: Expression): Type? { switch callee {
+	fun dotResultOf(callee: Expression): NiceType? { switch callee {
 			case Dot(_, _, result):
 				return result
 			case _:
@@ -471,7 +446,6 @@ class ReflectPostLowerer {
 			case UnsafeBitCast(inner, _): return exprMentions(inner, x)
 			case Assignop(n, _, v): return exprMentions(n, x) or exprMentions(v, x)
 			case Spread(inner): return exprMentions(inner, x)
-			case CapturedVar(name, _): return name == x
 			case EnumTag(inner): return exprMentions(inner, x)
 			case Enum(_, _, tag, args):
 				if exprMentions(tag, x) { return true }
@@ -518,10 +492,6 @@ class ReflectPostLowerer {
 
 				return false
 			case Var(name, expr, _):
-				if name == x { return true }
-
-				return exprMentions(expr, x)
-			case Const(name, expr, _):
 				if name == x { return true }
 
 				return exprMentions(expr, x)
@@ -597,17 +567,7 @@ class ReflectPostLowerer {
 				}
 
 				return false
-			case RefInc(es):
-				for e in es {
-					if exprMentions(e, x) { return true }
-				}
-
-				return false
-			case DeferRefDec(es):
-				for e in es {
-					if exprMentions(e, x) { return true }
-				}
-
+			case RefInc(_) | DeferRefDec(_):
 				return false
 			case Continue: return false
 			case Break: return false
@@ -680,27 +640,17 @@ class ReflectPostLowerer {
 	/// has no ARC payoff (`Int` would even ping-pong with `tryLowerIntIf`),
 	/// so they keep the fallback and the census stays focused on managed
 	/// slots. Mirrors `scalarStaticForName` plus tri-state/bool shapes.
-	fun isScalarishForFusion(t: Type?): Bool {
+	fun isScalarishForFusion(t: NiceType?): Bool {
 		if t == null {
 			return false
 		}
 
 		switch t {
 			case Nullable(inner): return isScalarishForFusion(inner)
-			case UnknownNullable(handle):
-				if handle.value != null {
-					return isScalarishForFusion(handle.value)
-				}
-
-				return false
-			case Unknown(handle):
-				if handle.value != null {
-					return isScalarishForFusion(handle.value)
-				}
-
-				return false
-			case ClassInstance(c, _): return isScalarishName(c.name)
-			case Class(c): return isScalarishName(c.name)
+			case UnknownNullable(inner): return isScalarishForFusion(inner)
+			case Unknown(inner): return isScalarishForFusion(inner)
+			case ClassInstance(_, _): return NiceType.isScalar(t)
+			case Class(_): return NiceType.isScalar(t)
 			case Enum(_): return true
 			case EnumInstance(_, _): return true
 			case _: return false
@@ -773,7 +723,7 @@ class ReflectPostLowerer {
 
 									if elseB != null, stmtMentions(elseB, name) { return null }
 
-									let fused = Statement.Var(name, Expression.If(cond, vv, Expression.Null(dataType), dataType), dataType)
+									let fused = Statement.Var(name, Expression.If(cond, vv, Expression.Null(dataType), dataType), dataType, false)
 									var rest: [Statement] = []
 
 									for k in list.length - 1 { rest.push(list[k + 1]) }
@@ -838,12 +788,6 @@ class ReflectPostLowerer {
 	/// Raw pre-pass over an unrewritten statement list: fuses adjacent
 	/// `Var(x, Null)` + conditional-`Assign` pairs BEFORE rewriting, so the
 	/// fused `Var(x, If(c, v, Null))` flows through the normal value
-	/// lowering (`tryLowerStructValue` whole-`If`, `tryLowerIntIf`,
-	/// `tryLowerArrayAny`) with proper per-branch hoisting. This is what
-	/// handles hoisted values (bag builds) that the post-pass must refuse
-	/// (use-before-def). Consumed assigns never reach the rewrite audit, so
-	/// the `reassign-temp` WARN only fires for pairs that survive both
-	/// passes. Preserves `globalLink` entries.
 	fun prefuseNullVarAssigns(els: [Statement]): [Statement] {
 		let out: [Statement] = []
 		var i = 0
@@ -876,8 +820,6 @@ class ReflectPostLowerer {
 		return out
 	}
 
-	/// Rewrites a statement list, draining hoisted bag-builds before
-	/// their owner (closures pattern — single eval, source order kept).
 	fun processStatementList(els: [Statement]): [Statement] {
 		let pre = prefuseNullVarAssigns(els)
 		let out: [Statement] = []
@@ -908,7 +850,7 @@ class ReflectPostLowerer {
 	}
 
 	/// Rewrites a single-statement child (branches, loop bodies, catches):
-	/// hoisted bag-builds wrap into a block with their owner.
+	/// hoisted lowering statements wrap into a block with their owner.
 	fun rewriteStmtHoisted(s: Statement): Statement {
 		let saved = drainHoisted()
 		let savedHoistable = hoistable
@@ -928,7 +870,7 @@ class ReflectPostLowerer {
 	/// Scalar receiver -> explicit `String.from*` static name, mirroring
 	/// genC `scalarToString` (decimal only, radix dropped in Phase 1).
 	/// Null for every non-scalar shape (genC fallback owns those).
-	fun scalarStaticFor(t: Type?): String? {
+	fun scalarStaticFor(t: NiceType?): String? {
 		if t == null {
 			return null
 		}
@@ -939,68 +881,45 @@ class ReflectPostLowerer {
 			case UnknownNullable(inner):
 				return scalarStaticFor(inner)
 			case Unknown(inner):
-				return scalarStaticFor(inner.value)
-			case ClassInstance(c, _):
-				return scalarStaticForName(c.name)
-			case Class(c):
-				return scalarStaticForName(c.name)
+				return scalarStaticFor(inner)
+			case _:
+				return scalarStaticFromBuiltin(NiceType.builtinOf(t))
+		}
+	}
+
+	/// Mirrors genC `scalarToString` + `printTypeConverter` (`UInt32`
+	/// formats via `fromUInt64` — `fromInt32` would go negative over
+	/// 2^31, same as the converter's `UInt32 -> String` arm).
+	fun scalarStaticFromBuiltin(b: NiceBuiltin): String? {
+		switch b {
+			case Int: return 'fromInt32'
+			case Int8: return 'fromInt32'
+			case Int16: return 'fromInt32'
+			case Int32: return 'fromInt32'
+			case UInt8: return 'fromInt32'
+			case UInt16: return 'fromInt32'
+			case UInt32: return 'fromUInt64'
+			case UInt64: return 'fromUInt64'
+			case Int64: return 'fromInt64'
+			case Float: return 'fromFloat'
+			case Float32: return 'fromFloat'
+			case Number: return 'fromFloat'
+			case Bool: return 'fromBool'
 			case _:
 				return null
 		}
 	}
 
-	/// Name-level mapping (both `Class` and `ClassInstance` shapes).
-	/// Mirrors genC `scalarToString` + `printTypeConverter` (`UInt32`
-	/// formats via `fromUInt64` — `fromInt32` would go negative over
-	/// 2^31, same as the converter's `UInt32 -> String` arm).
-	fun scalarStaticForName(name: String?): String? {
-		if name == 'Int' or name == 'Int8' or name == 'Int16' or name == 'Int32' {
-			return 'fromInt32'
-		}
-
-		if name == 'UInt8' or name == 'UInt16' {
-			return 'fromInt32'
-		}
-
-		if name == 'UInt32' {
-			return 'fromUInt64'
-		}
-
-		if name == 'Int64' {
-			return 'fromInt64'
-		}
-
-		if name == 'UInt64' {
-			return 'fromUInt64'
-		}
-
-		if name == 'Float' or name == 'Float32' or name == 'Number' {
-			return 'fromFloat'
-		}
-
-		if name == 'Bool' {
-			return 'fromBool'
-		}
-
-		return null
-	}
-
 	/// The `String` class type for the explicit static callee base.
 	/// Null when unresolvable (caller keeps the genC fallback).
-	fun stringClassType(): Type? {
-		for c in niceProject.classes {
-			if c.name == 'String' {
-				return c.classType
-			}
-		}
-
-		return null
+	fun stringClassType(): NiceType? {
+		return niceProject.typeString
 	}
 
 	/// Carried type behind an expression (fallback when the
 	/// `expressionType` map entry was dropped by a pass rebuild).
 	/// Literal arms mirror genC `getType` (shape-typed, never null).
-	fun carriedTypeOf(e: Expression): Type? { switch e {
+	fun carriedTypeOf(e: Expression): NiceType? { switch e {
 			case Ident(_, dataType):
 				return dataType
 			case This(me):
@@ -1028,29 +947,29 @@ class ReflectPostLowerer {
 			case Unop(op, postfix, inner):
 				// Mirrors genC `getType`: `!x` is always `Bool`, else recurse.
 				if not postfix, op == Token.KNot or op == Token.Exclamation {
-					return niceProject.typer.typeBool
+					return niceProject.typeBool
 				}
 
 				return carriedTypeOf(inner)
 			case Array(_, arrayType):
 				return arrayType
 			case Int(_):
-				return niceProject.typer.typeInt
+				return niceProject.typeInt
 			case Float(_):
-				return niceProject.typer.typeFloat
+				return niceProject.typeFloat
 			case String(_):
-				return niceProject.typer.typeString
+				return niceProject.typeString
 			case True:
-				return niceProject.typer.typeBool
+				return niceProject.typeBool
 			case False:
-				return niceProject.typer.typeBool
+				return niceProject.typeBool
 			case _:
 				return null
 		} }
 
 	/// Receiver type: map first (survives for literals like `5`/`true`
 	/// that carry no payload type), carried payload as fallback.
-	fun baseTypeOf(e: Expression): Type? {
+	fun baseTypeOf(e: Expression): NiceType? {
 		if let t = niceProject.expressionType.get(e) {
 			return t
 		}
@@ -1059,34 +978,14 @@ class ReflectPostLowerer {
 	}
 
 	/// True for the dynamic `Any` shape that genC routes via reflection.
-	fun isAnyType(t: Type?): Bool {
+	fun isAnyType(t: NiceType?): Bool {
 		if t == null {
 			return false
 		}
 
-		return t == niceProject.typer.typeAny
+		return NiceType.isBuiltin(t, NiceBuiltin.Any)
 	}
 
-	/// Callee for the explicit bag construction. Uses the C name with the
-	/// `native` flag, exactly like the normalizer-built call Idents for
-	/// `@rename` declares (`malloc(...)` precedent prints raw). No
-	/// existence check needed: genC emits the definition unconditionally.
-	fun bagNewCallee(): Expression {
-		let id = Expression.Ident('Any_objectNew_', null)
-		niceProject.native.set(id, true)
-		return id
-	}
-
-	/// Callee for the explicit field stores (same convention as above).
-	fun bagSetCallee(): Expression {
-		let id = Expression.Ident('Any_objectSet_', null)
-		niceProject.native.set(id, true)
-		return id
-	}
-
-	/// Callee for explicit D7 truthiness conversion (same convention as the
-	/// bag callees — the C name prints raw; genC emits the definition
-	/// unconditionally, so no existence check needed).
 	fun toBoolCallee(): Expression {
 		let id = Expression.Ident('Any_toBool_', null)
 		niceProject.native.set(id, true)
@@ -1144,516 +1043,21 @@ class ReflectPostLowerer {
 		if needsTruthinessWrap(e) {
 			boolLowered++
 			traceLog('REFLECT-POST-LOWERED bool ' + currentFuncName + ' kind=' + kindOfExpr(e))
-			return Expression.Call(toBoolCallee(), [e], niceProject.typer.typeBool, CallKind.Function, [])
+			return Expression.Call(toBoolCallee(), [e], niceProject.typeBool, CallKind.Function, [])
 		}
 		return e
 	}
 
-	/// True for plain bag fields: scalars and object pointers bridge to
-	/// `Any` identically in the lowered `Any_objectSet` call and in the
-	/// genC fallback, so no conversion can diverge. Nullable wrappers
-	/// around plain shapes lower too (the set-call printer applies the
-	/// same `Nullable -> Any` bridge the fallback uses; null flows as
-	/// nullptr). Everything else (`Any` itself excluded as dynamic,
-	/// `Function` needs pair boxing, `Struct`/generics/erased shapes need
-	/// type-directed conversion) keeps the fallback.
-	fun isPlainBagField(t: Type?): Bool {
-		if t == null {
-			return false
-		}
-
-		switch t {
-			case Nullable(inner):
-				return isPlainBagField(inner)
-			case UnknownNullable(handle):
-				if handle.value != null {
-					return isPlainBagField(handle.value)
-				}
-				return false
-			case Unknown(handle):
-				if handle.value != null {
-					return isPlainBagField(handle.value)
-				}
-				return false
-			case ClassInstance(c, _):
-				return c.name != 'Any'
-			case Class(c):
-				return c.name != 'Any'
-			case _:
-				return false
-		}
-	}
-
-	/// Pure pre-gate: can this value lower to a bag without side effects
-	/// beyond its own evaluation? Mirrors the commit paths exactly
-	/// (same predicate, no pushes), so a pass here guarantees the commit
-	/// cannot strand partial builds in `hoisted`. Logs blockers with a
-	/// nesting path for triage; silent on success.
-	fun canLowerValue(fv: Expression, where: String): Bool {
-		switch fv {
-			case Object(_, vals, _):
-				for i in vals.length {
-					if not canLowerValue(vals[i], where + '.' + i) {
-						return false
-					}
-				}
-
-				return true
-			case _:
-				let ft = baseTypeOf(fv)
-
-				switch ft {
-					case Struct(_, fts):
-						for i in fts.length {
-							if not canLowerType(fts[i], where + '.' + i) {
-								return false
-							}
-						}
-
-						return true
-					case _:
-						if not isPlainBagField(ft) {
-							var typeName = 'null'
-
-							if ft != null {
-								typeName = Type.stringify(ft)
-							}
-
-							traceLog('REFLECT-POST-KEPT ' + where + ' kind=' + kindOfExpr(fv) + ' type=' + typeName)
-							return false
-						}
-
-						return true
-				}
-		}
-	}
-
-	/// Pure pre-gate over a struct type's fields (same contract as above).
-	fun canLowerType(t: Type?, where: String): Bool {
-		if t == null {
-			traceLog('REFLECT-POST-KEPT ' + where + ' untyped')
-			return false
-		}
-
-		switch t {
-			case Struct(_, fts):
-				for i in fts.length {
-					if not canLowerType(fts[i], where + '.' + i) {
-						return false
-					}
-				}
-
-				return true
-			case _:
-				if not isPlainBagField(t) {
-					traceLog('REFLECT-POST-KEPT ' + where + ' type=' + Type.stringify(t))
-					return false
-				}
-
-				return true
-		}
-	}
-
-	/// Trial lowering: struct value in an `Any` position becomes an
-	/// explicit bag build. Two heads share one tail:
-	/// - object literal: field exprs (already rewritten) go straight into
-	///   the per-field sets (no intermediate struct — fewer allocs than
-	///   the genC shape, same order, same single eval);
-	/// - any other struct-typed expression (`Ident`/`Dot`/`Call` result):
-	///   hoists `Var($pspN, expr, structT)` once (single eval for
-	///   side-effecting exprs), field reads are `Dot($pspN, f)` temps.
-	/// Then: `Var($psbN, Any_objectNew_())` plus one
-	/// `Any_objectSet_($psbN, "field", fieldExpr)` per field, returning
-	/// the bag temp. Skips (genC fallback owns): non-hoistable positions,
-	/// non-plain fields, untyped fields, length mismatches, non-struct
-	/// shapes. Fat-typed fields can never pass the plain-field gate, so
-	/// pair boxing stays in the fallback exactly as today.
-	fun tryLowerStructValue(e: Expression, targetIsAny: Bool): Expression? {
-		if not targetIsAny {
-			return null
-		}
-
-		if not hoistable {
-			traceLog('REFLECT-POST-KEPT struct no-hoist position')
-			return null
-		}
-
-		switch e {
-			case Object(names, vals, _):
-				if names.length != vals.length {
-					traceLog('REFLECT-POST-KEPT object length mismatch')
-					return null
-				}
-
-				bagSites++
-
-				if not canLowerFields(vals, 'object') {
-					return null
-				}
-
-				return lowerObjectFields(names, vals)
-			case If(cond, eif, eelse, _):
-				// Conditional materialization: exactly one branch runs, so
-				// each lowered branch builds inside its own block. Partial
-				// lowering is sound only when the unlowered branch assigns
-				// safely as-is (bridge/box/nullptr — same conversion the
-				// fallback applies); fat/struct/untyped inline values would
-				// mis-convert, so those keep the whole If on the fallback.
-				bagSites++
-				let okA = canLowerValue(eif, 'then')
-				let okB = canLowerValue(eelse, 'else')
-				var canA = okA
-				var canB = okB
-
-				if not canA {
-					canA = inlineSafeAsAny(eif)
-				}
-
-				if not canB {
-					canB = inlineSafeAsAny(eelse)
-				}
-
-				if canA {
-					if canB {
-						return lowerIfStruct(cond, eif, eelse, okA, okB)
-					}
-				}
-
-				traceLog('REFLECT-POST-KEPT if unsafe branch')
-				return null
-			case _:
-				let st = baseTypeOf(e)
-
-				switch st {
-					case Struct(snames, sfts):
-						bagSites++
-
-						if not canLowerTypeList(sfts, 'struct') {
-							return null
-						}
-
-						return lowerStructExpr(e, st, snames, sfts)
-					case _:
-						return null
-				}
-		}
-	}
-
-	/// Pure pre-gate over a field-value list (no pushes, logs blockers).
-	fun canLowerFields(vals: [Expression], where: String): Bool {
-		for i in vals.length {
-			if not canLowerValue(vals[i], where + '.' + i) {
-				return false
-			}
-		}
-
-		return true
-	}
-
-	/// Pure pre-gate over a struct type's fields (same contract).
-	fun canLowerTypeList(fts: [Type], where: String): Bool {
-		for i in fts.length {
-			if not canLowerType(fts[i], where + '.' + i) {
-				return false
-			}
-		}
-
-		return true
-	}
-
-	/// Conditional lowering: temp + If statement with per-branch builds.
-	/// `okA`/`okB` come from the pure pre-gate above, so both commits are
-	/// infallible and hoist strictly inside their own block.
-	fun lowerIfStruct(cond: Expression, eif: Expression, eelse: Expression, okA: Bool, okB: Bool): Expression {
-		let anyT = niceProject.typer.typeAny
-		let pst = '$pst' + tempId
-		tempId++
-		hoisted.push(Statement.Var(pst, Expression.Null(anyT), anyT))
-		// Branch A builds into its own block (commits hoist here, in order).
-		// Fresh Ident per use (same name = same variable; never share one
-		// IR object between parents).
-		let savedA = drainHoisted()
-		var valA = eif
-
-		if okA {
-			if let loweredA = tryLowerStructValue(eif, true) {
-				valA = loweredA
-			}
-		}
-
-		var blockA: [Statement] = []
-
-		for h in drainHoisted() {
-			blockA.push(h)
-		}
-
-		restoreHoisted(savedA)
-		blockA.push(Statement.Assign(Expression.Ident(pst, anyT), valA, null))
-		// Branch B (same shape).
-		let savedB = drainHoisted()
-		var valB = eelse
-
-		if okB {
-			if let loweredB = tryLowerStructValue(eelse, true) {
-				valB = loweredB
-			}
-		}
-
-		var blockB: [Statement] = []
-
-		for h in drainHoisted() {
-			blockB.push(h)
-		}
-
-		restoreHoisted(savedB)
-		blockB.push(Statement.Assign(Expression.Ident(pst, anyT), valB, null))
-		hoisted.push(Statement.If(cond, Statement.Block(blockA), Statement.Block(blockB)))
-		bagLowered++
-		traceLog('REFLECT-POST-LOWERED if->bag')
-		return Expression.Ident(pst, anyT)
-	}
-
-	/// Shared field pass (pre-gated by `tryLowerStructValue` — the checks
-	/// below only re-verify defensively and never push before their own
-	/// gate): nested struct values lower first (their build hoists before
-	/// the outer sets that consume the inner bag temp); a nested failure
-	/// keeps the whole outer object on the fallback (an inline nested
-	/// literal would bypass materialization). Plain leaves pass through
-	/// for the set-call conversion. Returns null when the outer object
-	/// must stay on the fallback.
-	fun lowerObjectFields(names: [String], vals: [Expression]): Expression? {
-		if names.length != vals.length {
-			traceLog('REFLECT-POST-KEPT object length mismatch')
-			return null
-		}
-
-		var newVals: [Expression] = []
-
-		for i in vals.length {
-			if let fv = lowerFieldValue(vals[i], i) {
-				newVals.push(fv)
-			} else {
-				return null
-			}
-		}
-
-		return buildBag(names, newVals)
-	}
-
-	/// One field: nested struct shapes lower recursively, leaves take
-	/// the plain gate (scalars/pointers convert identically in the set
-	/// call and in the fallback). Null keeps the outer object.
-	fun lowerFieldValue(fv: Expression, index: Int): Expression? {
-		var nested = false
-
-		switch fv {
-			case Object(_, _, _):
-				nested = true
-			case _:
-				nested = isStructShape(baseTypeOf(fv))
-		}
-
-		if nested {
-			if let inner = tryLowerStructValue(fv, true) {
-				return inner
-			}
-
-			traceLog('REFLECT-POST-KEPT object nested field[' + index + '] kept')
-			return null
-		}
-
-		let ft = baseTypeOf(fv)
-
-		if not isPlainBagField(ft) {
-			var typeName = 'null'
-
-			if ft != null {
-				typeName = Type.stringify(ft)
-			}
-
-			traceLog('REFLECT-POST-KEPT object field[' + index + '] kind=' + kindOfExpr(fv) + ' type=' + typeName)
-			return null
-		}
-
-		return fv
-	}
-
-	/// Struct-expression head (pre-gated by `tryLowerStructValue` — same
-	/// defensive-re-verify contract as above): spill the value once, then
-	/// share the field pass (nested struct reads lower recursively off
-	/// the spill temp).
-	fun lowerStructExpr(e: Expression, structT: Type, snames: [String], sfts: [Type]): Expression? {
-		for ft in sfts {
-			if not isPlainBagField(ft) {
-				if not isStructShape(ft) {
-					var typeName = 'null'
-
-					if ft != null {
-						typeName = Type.stringify(ft)
-					}
-
-					traceLog('REFLECT-POST-KEPT struct field type=' + typeName)
-					return null
-				}
-			}
-		}
-
-		if not hoistable {
-			traceLog('REFLECT-POST-KEPT struct no-hoist position')
-			return null
-		}
-
-		let sp = '$psp' + tempId
-		tempId++
-		hoisted.push(Statement.Var(sp, e, structT))
-		var rawVals: [Expression] = []
-
-		for i in snames.length {
-			rawVals.push(Expression.Dot(Expression.Ident(sp, structT), snames[i], sfts[i]))
-		}
-
-		var newVals: [Expression] = []
-
-		for i in rawVals.length {
-			if let fv = lowerFieldValue(rawVals[i], i) {
-				newVals.push(fv)
-			} else {
-				return null
-			}
-		}
-
-		return buildBag(snames, newVals)
-	}
-
-	/// True for inline-struct shapes (nested bags recurse through them).
-	fun isStructShape(t: Type?): Bool {
-		if t == null {
-			return false
-		}
-
-		switch t {
-			case Struct(_, _):
-				return true
-			case _:
-				return false
-		}
-	}
-
-	/// True for function-typed values (pair boxing lives in genC).
-	/// Anything this flags must never cross a plain `Any` conversion,
-	/// in either direction (the fallback boxes it via `isBoxableFat`).
-	fun isFatType(t: Type?): Bool {
-		if t == null {
-			return false
-		}
-
-		switch t {
-			case Function(_, _, _):
-				return true
-			case Nullable(inner):
-				return isFatType(inner)
-			case _:
-				return false
-		}
-	}
-
-	/// True when a value is safe to assign into an `Any` slot as-is
-	/// (bridge/box/nullptr — exactly what the fallback emits there).
-	/// Object literals and struct values need materialization, fat
-	/// values need pair boxing, untyped values keep the fallback.
-	/// Nullable wrappers unwrap first: `String?` is as safe as `String`,
-	/// but `Nullable(Struct)` / `Nullable(Function)` still need their
-	/// own lowering/boxing and return false here.
-	fun inlineSafeAsAny(v: Expression): Bool {
-		switch v {
-			case Object(_, _, _):
-				return false
-			case Null(_):
-				return true
-			case _:
-				let ft = baseTypeOf(v)
-
-				if ft == null {
-					return false
-				}
-
-				if isFatType(ft) {
-					return false
-				}
-
-				var unwrapped = ft
-
-				switch unwrapped {
-					case Nullable(inner):
-						unwrapped = inner
-					case UnknownNullable(handle):
-						if handle.value != null {
-							unwrapped = handle.value
-						} else {
-							return false
-						}
-					case Unknown(handle):
-						if handle.value != null {
-							unwrapped = handle.value
-						} else {
-							return false
-						}
-					case _:
-				}
-
-				switch unwrapped {
-					case Struct(_, _):
-						return false
-					case _:
-						return true
-				}
-		}
-	}
-
-	/// Shared tail: `Var($psbN, Any_objectNew_())` + per-field sets.
-	/// Fresh Ident per use (same name = same variable; never share one
-	/// IR object between parents).
-	fun buildBag(names: [String], vals: [Expression]): Expression? {
-		if not hoistable {
-			traceLog('REFLECT-POST-KEPT object no-hoist position')
-			return null
-		}
-
-		let anyT = niceProject.typer.typeAny
-		let bag = '$psb' + tempId
-		tempId++
-		hoisted.push(Statement.Var(bag, Expression.Call(bagNewCallee(), [], anyT, CallKind.Function, []), anyT))
-
-		// Explicit expects: the value converts to `Any` exactly like the
-		// genC fallback's per-field conversion (scalars box, pointers
-		// bridge). Reuses the tested call-argument printer.
-		let setExpects = [anyT, niceProject.typer.typeString, anyT]
-
-		for i in names.length {
-			let key = Expression.String(names[i])
-			hoisted.push(Statement.Call(bagSetCallee(), [Expression.Ident(bag, anyT), key, vals[i]], setExpects, CallKind.Function))
-		}
-
-		bagLowered++
-		traceLog('REFLECT-POST-LOWERED object->bag fields=' + names.length)
-		return Expression.Ident(bag, anyT)
-	}
-
-	/// Trial lowering on a call argument: struct value into an `Any`
-	/// parameter becomes the bag temp (built by `tryLowerStructValue`);
-	/// array literal into an `Any` parameter becomes the `Array<Any>` temp
-	/// (built by `tryLowerArrayAny` — fixes env loss the raw pointer bridge
-	/// would cause). Explicit `expects` hit the fast path; empty/missing
+	/// Trial lowering on a call argument: an array literal in an `Any`
+	/// parameter becomes the `Array<Any>` temp (built by
+	/// `tryLowerArrayAny` — fixes env loss the raw pointer bridge would
+	/// cause). Explicit `expects` hit the fast path; empty/missing
 	/// `expects` consult the callee signature read-only (`paramIsAny`) —
 	/// the lowering itself does the conversion, no IR `expects` are written.
-	fun lowerCallObjectArg(arg: Expression, expects: [Type]?, index: Int, callee: Expression, kind: CallKind): Expression {
+	fun lowerCallObjectArg(arg: Expression, expects: [NiceType]?, index: Int, callee: Expression, kind: CallKind): Expression {
 		if let ex = expects {
 			if index < ex.length {
 				if isAnyType(ex[index]) {
-					if let bag = tryLowerStructValue(arg, true) {
-						return bag
-					}
-
 					if let arr = tryLowerArrayAny(arg, true) {
 						return arr
 					}
@@ -1665,10 +1069,6 @@ class ReflectPostLowerer {
 
 		if paramIsAny(callee, kind, index) {
 			traceLog('REFLECT-POST call-arg via signature ' + index)
-
-			if let bag = tryLowerStructValue(arg, true) {
-				return bag
-			}
 
 			if let arr = tryLowerArrayAny(arg, true) {
 				return arr
@@ -1714,12 +1114,12 @@ class ReflectPostLowerer {
 	}
 
 	/// Memoized callee signatures (`name` / `Class_$method` keys).
-	let sigCache: [String : [Type]] = [:]
+	let sigCache: [String : [NiceType]] = [:]
 	var sigCacheMisses Int = 0
 
 	/// Param dataTypes of a plain global (Hexa-implemented or not — the
 	/// read is type-only; calls into it still print as before).
-	fun globalParamTypes(name: String): [Type]? {
+	fun globalParamTypes(name: String): [NiceType]? {
 		if let hit = sigCache.get(name) {
 			return hit
 		}
@@ -1728,7 +1128,7 @@ class ReflectPostLowerer {
 				case Function(gname, _, _, _, gfuncType, _, _):
 					if gname == name { switch gfuncType {
 							case Function(fargs, _, _):
-								var out: [Type] = []
+								var out: [NiceType] = []
 
 								for fa in fargs {
 									out.push(fa.dataType)
@@ -1748,7 +1148,7 @@ class ReflectPostLowerer {
 	/// (following `extend`, like ARC's method resolution). Static bases
 	/// (`Uppercase`) resolve through `staticMethods`; anything
 	/// unresolvable returns null and keeps the fallback.
-	fun methodParamTypes(base: Expression, name: String): [Type]? {
+	fun methodParamTypes(base: Expression, name: String): [NiceType]? {
 		let bt = baseTypeOf(base)
 
 		if bt == null {
@@ -1788,7 +1188,7 @@ class ReflectPostLowerer {
 						case Function(mname, _, _, _, ftype, _, _):
 							if mname == name { switch ftype {
 									case Function(fargs, _, _):
-										var out: [Type] = []
+										var out: [NiceType] = []
 
 										for fa in fargs {
 											out.push(fa.dataType)
@@ -1805,7 +1205,7 @@ class ReflectPostLowerer {
 						case Function(mname, _, _, _, ftype, _, _):
 							if mname == name { switch ftype {
 									case Function(fargs, _, _):
-										var out: [Type] = []
+										var out: [NiceType] = []
 
 										for fa in fargs {
 											out.push(fa.dataType)
@@ -1843,7 +1243,7 @@ class ReflectPostLowerer {
 	/// guard (radix dropped — decimal only in Phase 1, same as genC),
 	/// `String`-typed receivers excluded by construction (not scalar).
 	/// Returns null when not applicable (genC fallback owns it).
-	fun lowerScalarToString(callee: Expression, args: [Expression], result: Type): Expression? { switch callee {
+	fun lowerScalarToString(callee: Expression, args: [Expression], result: NiceType): Expression? { switch callee {
 			case Dot(base, name, _):
 				if name != 'toString' {
 					return null
@@ -1871,7 +1271,7 @@ class ReflectPostLowerer {
 					var typeName = 'null'
 
 					if st != null {
-						typeName = Type.stringify(st)
+						typeName = NiceType.stringify(st)
 					}
 
 					traceLog('REFLECT-POST-KEPT toString over ' + kindOfExpr(base) + ' type=' + typeName)
@@ -1895,19 +1295,19 @@ class ReflectPostLowerer {
 
 	/// True for the `Int` declared target (the only scalar `printInitializer`
 	/// special-cases: `var x Int = cond ? a : b` where a branch is `Int?`).
-	fun isIntTarget(t: Type?): Bool {
+	fun isIntTarget(t: NiceType?): Bool {
 		if t == null {
 			return false
 		}
 
-		return t == niceProject.typer.typeInt
+		return NiceType.isBuiltin(t, NiceBuiltin.Int)
 	}
 
 	/// Trial lowering (#2): `Var/Const/Assign/Return` with `Int` target and
 	/// an `If` value becomes a hoisted temp + `If` statement with per-branch
 	/// `Assign`s. Each branch then converts toward `Int` through the normal
 	/// `Assign` path instead of the outer `forcedCast` truncating a pointer
-	/// (`C4311`). Mirrors `lowerIfStruct` but for scalars: no field gates,
+	/// (`C4311`). Same shape as `tryLowerArrayAny`: no field gates,
 	/// any branch type works (same converter the fallback applies).
 	/// Non-hoistable positions keep the genC `printInitializer` fallback.
 	fun tryLowerIntIf(e: Expression, targetIsInt: Bool): Expression? {
@@ -1924,10 +1324,10 @@ class ReflectPostLowerer {
 					return null
 				}
 
-				let intT = niceProject.typer.typeInt
+				let intT = niceProject.typeInt
 				let pst = '$pst' + tempId
 				tempId++
-				hoisted.push(Statement.Var(pst, Expression.Int(0), intT))
+				hoisted.push(Statement.Var(pst, Expression.Int(0), intT, false))
 				let savedA = drainHoisted()
 				var blockA: [Statement] = []
 
@@ -1957,14 +1357,14 @@ class ReflectPostLowerer {
 
 	/// The `Array<Any>` element type for #3 (found by name; null when the
 	/// class is missing — caller keeps the genC `hexaItems` fallback).
-	fun arrayAnyType(): Type? {
+	fun arrayAnyType(): NiceType? {
 		for c in niceProject.classes {
-			if c.name == 'Array' {
+			if c.builtin == NiceBuiltin.Array {
 				switch c.classType {
 					case Class(ct):
-						return Type.ClassInstance(ct, [niceProject.typer.typeAny])
+						return NiceType.ClassInstance(ct, [niceProject.typeAny])
 					case ClassInstance(ct, _):
-						return Type.ClassInstance(ct, [niceProject.typer.typeAny])
+						return NiceType.ClassInstance(ct, [niceProject.typeAny])
 					case _:
 				}
 			}
@@ -2003,14 +1403,13 @@ class ReflectPostLowerer {
 
 				let tmp = '$arr' + tempId
 				tempId++
-				hoisted.push(Statement.Var(tmp, Expression.New(Expression.Ident('Array', null), [Expression.Int(vals.length)], arrT), arrT))
-				hoisted.push(Statement.Var(tmp, Expression.New(Expression.Ident('Array', null), [Expression.Int(0)], arrT), arrT))
+				hoisted.push(Statement.Var(tmp, Expression.New(Expression.Ident('Array', null), [Expression.Int(0)], arrT), arrT, false))
 				// Explicit `[Any]` expects (not the `[]`-derive precedent):
 				// `callExpects` cannot resolve the `Dot` callee, so empty
 				// expects would print elements raw (`String_*` into `Any_*`
 				// param → C2664). With `Any` the normal call-arg conversion
 				// boxes/bridges each element (scalars box, fat pairs).
-				let pushExpects = [niceProject.typer.typeAny]
+				let pushExpects = [niceProject.typeAny]
 
 				for v in vals {
 					hoisted.push(Statement.Call(Expression.Dot(Expression.Ident(tmp, arrT), 'push', null), [v], pushExpects, CallKind.VirtualMethod))
@@ -2047,40 +1446,19 @@ class ReflectPostLowerer {
 
 				let loweredArgs = lowerCallObjectArgs(na, expects, nc, kind)
 				return Statement.Call(nc, loweredArgs, expects, kind)
-			case Var(name, expr, dataType):
+			case Var(name, expr, dataType, isConst):
 				let ne = rewriteExpr(expr)
-				scopeBind(name, false, dataType)
-
-				if let bag = tryLowerStructValue(ne, isAnyType(dataType)) {
-					return Statement.Var(name, bag, dataType)
-				}
+				scopeBind(name, isConst, dataType)
 
 				if let arr = tryLowerArrayAny(ne, isAnyType(dataType)) {
-					return Statement.Var(name, arr, dataType)
+					return Statement.Var(name, arr, dataType, isConst)
 				}
 
 				if let tmp = tryLowerIntIf(ne, isIntTarget(dataType)) {
-					return Statement.Var(name, tmp, dataType)
+					return Statement.Var(name, tmp, dataType, isConst)
 				}
 
-				return Statement.Var(name, ne, dataType)
-			case Const(name, expr, dataType):
-				let ne = rewriteExpr(expr)
-				scopeBind(name, true, dataType)
-
-				if let bag = tryLowerStructValue(ne, isAnyType(dataType)) {
-					return Statement.Const(name, bag, dataType)
-				}
-
-				if let arr = tryLowerArrayAny(ne, isAnyType(dataType)) {
-					return Statement.Const(name, arr, dataType)
-				}
-
-				if let tmp = tryLowerIntIf(ne, isIntTarget(dataType)) {
-					return Statement.Const(name, tmp, dataType)
-				}
-
-				return Statement.Const(name, ne, dataType)
+				return Statement.Var(name, ne, dataType, isConst)
 			case Function(name, body, args, defaults, funcType, variadic, isAsync):
 				// Defaults evaluate at call time in the caller scope — never
 				// hoist out of them (same rule as nested function defaults).
@@ -2093,10 +1471,6 @@ class ReflectPostLowerer {
 				let ne = rewriteExpr(e)
 
 				if currentReturn != null, isAnyType(currentReturn) {
-					if let bag = tryLowerStructValue(ne, true) {
-						return Statement.Return(bag)
-					}
-
 					if let arr = tryLowerArrayAny(ne, true) {
 						return Statement.Return(arr)
 					}
@@ -2126,10 +1500,6 @@ class ReflectPostLowerer {
 				let nv = rewriteExpr(value)
 				auditAssignTarget(nn)
 
-				if let bag = tryLowerStructValue(nv, isAnyType(baseTypeOf(nn))) {
-					return Statement.Assign(nn, bag, to)
-				}
-
 				if let arr = tryLowerArrayAny(nv, isAnyType(baseTypeOf(nn))) {
 					return Statement.Assign(nn, arr, to)
 				}
@@ -2138,11 +1508,6 @@ class ReflectPostLowerer {
 					return Statement.Assign(nn, tmp, to)
 				}
 
-				if baseTypeOf(nn) == null {
-					if canLowerValue(nv, 'assign-untyped') {
-						traceLog('REFLECT-POST-KEPT assign untyped struct in ' + currentFuncName + ' target=' + kindOfExpr(nn))
-					}
-				}
 				return Statement.Assign(nn, nv, to)
 			case Assignop(name, op, value):
 				return Statement.Assignop(rewriteExpr(name), op, rewriteExpr(value))
@@ -2214,10 +1579,8 @@ class ReflectPostLowerer {
 				return Statement.PlainSwitch(rewriteExpr(expr), newCases, newStatements)
 			case SuperConstructor(args):
 				return Statement.SuperConstructor(rewriteExprList(args))
-			case RefInc(name):
-				return Statement.RefInc(rewriteExprList(name))
-			case DeferRefDec(name):
-				return Statement.DeferRefDec(rewriteExprList(name))
+			case RefInc(_) | DeferRefDec(_):
+				return s
 			case Continue | Break:
 				return s
 			case _:
@@ -2234,7 +1597,6 @@ class ReflectPostLowerer {
 			case Block(_): return 'Block'
 			case Call(_, _, _, _): return 'Call'
 			case Var(_, _, _): return 'Var'
-			case Const(_, _, _): return 'Const'
 			case Function(_, _, _, _, _, _, _): return 'Function'
 			case Return(_): return 'Return'
 			case If(_, _, _): return 'If'
@@ -2291,7 +1653,6 @@ class ReflectPostLowerer {
 			case EnumParameter(_, _): return 'EnumParameter'
 			case Underscore: return 'Underscore'
 			case Spread(_): return 'Spread'
-			case CapturedVar(_, _): return 'CapturedVar'
 			case StringConcatenation(_, _): return 'StringConcatenation'
 			case StringIndex(_, _, _): return 'StringIndex'
 			case NativeOperator(_, _, _, _, _): return 'NativeOperator'
@@ -2311,7 +1672,7 @@ class ReflectPostLowerer {
 	/// Rewrites a nested function body with its own hoisting scope,
 	/// return-type context and census scope (same contract as
 	/// `rewriteFnStmt`).
-	fun rewriteNestedBody(body: Statement, args: [String], funcType: Type, name: String?): Statement {
+	fun rewriteNestedBody(body: Statement, args: [String], funcType: NiceType, name: String?): Statement {
 		let savedHoisted = drainHoisted()
 		let savedHoistable = hoistable
 		let savedReturn = currentReturn
@@ -2328,9 +1689,7 @@ class ReflectPostLowerer {
 		return kept
 	}
 
-	/// Trial lowering helper (see `tryLowerStructValue`): lowers struct args
-	/// at `Any` parameter positions, preserving order.
-	fun lowerCallObjectArgs(args: [Expression], expects: [Type]?, callee: Expression, kind: CallKind): [Expression] {
+	fun lowerCallObjectArgs(args: [Expression], expects: [NiceType]?, callee: Expression, kind: CallKind): [Expression] {
 		let out: [Expression] = []
 
 		for i in args.length {
