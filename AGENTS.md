@@ -29,6 +29,7 @@ Only `source\...` (compiler) and `library\...` (std) are described below, ignore
 - source\compiler\normalizer.hexa simplifier (`class Normalizer.normalize`: typed AST → `NiceProject` nice nodes for codegen, keyword/globalAccessor handling, inline opts)
 - source\compiler\normalizing\arc.hexa ARC ref-counting pass (`ArcInserter`: inserts RefInc/DeferRefDec after Normalizer)
 - source\compiler\normalizing\reflect.hexa reflect pre-lowering pass (`ReflectLowerer`: lowers dynamic `Any` shapes to explicit reflection calls after Normalizer, before ClosureLifter; genC stays almost-pure C AST printer)
+- source\compiler\normalizing\casts.hexa `CastInserter` Materializes the typer's IMPLICIT conversions as `Expression.ImplicitCast`
 - source\compiler\normalizing\reflectPost.hexa reflect post-lowering pass (`ReflectPostLowerer`: runs after ClosureLifter, before ArcInserter; scalar `.toString()` → explicit `String.from*`, object/struct → explicit `Any_objectNew_()`/`Any_objectSet_()` bags incl. nesting, spills, conditional-`If` branches and empty-`expects` calls via signature probe, hoist scoping for conditional positions, plus a report-only ARC-shape census; genC fallbacks stay intact)
 - source\compiler\normalizing\renaming.hexa field renaming strategy (`@asTitleCase`/`@asIs` → `FieldRenaming`)
 - source\data\data.hexa `enum Node` — full untyped syntax tree (String/Import/Var/Class/Function/Call/…)
