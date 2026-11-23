@@ -80,7 +80,7 @@ class GenCxx {
 	/// lie about the C value (the typer coerces `Any` uses to `Int` etc), so
 	/// operand classification and conversions key on the DECLARED type of
 	/// what is actually printed (see `cShape`/`valueType`)
-	var globalDecls: [String : Type] = [:]
+	var globalDecls: [String : NiceType] = [:]
 	/// F9: mangled `Promise_X_` struct names seen via `stringifyType`
 	/// (deduped) — after Types, emit per-`X` `operator co_await` + `promise_type`
 	/// + `coroutine_traits` in one inner `extern "C++"` block (needs complete
@@ -99,7 +99,7 @@ class GenCxx {
 	// no-env thunk for each. Filled lazily while the bodies print, exactly
 	// like `fatPairImpls`.
 	var fatPairGlobalNames: [String] = []
-	var fatPairGlobalTypes: [Type] = []
+	var fatPairGlobalTypes: [NiceType] = []
 	/// F10.4: instance METHODS boxed as callable `Any` values — a dynamic
 	/// read of a method name (`anyString.split`, `anyArray.forEach`) returns
 	/// the boxed `{impl, self}` pair the F10.3 dispatch already understands.
@@ -108,7 +108,7 @@ class GenCxx {
 	/// to the global ones, and the impl names join `fatPairImpls` so the
 	/// registry lookup finds them.
 	var fatPairMethodNames: [String] = []
-	var fatPairMethodTypes: [Type] = []
+	var fatPairMethodTypes: [NiceType] = []
 	/// F10.4: C receiver type per boxed method (`Name_`), so the thunk casts
 	/// the `void* env_` back to the typed `$this` slot.
 	var fatPairMethodSelf: [String] = []
@@ -116,7 +116,7 @@ class GenCxx {
 	var fatPairMethodDefaults: [[Expression]] = []
 	/// Declared type per LOCAL/param base name of the function being printed
 	/// (cleared at each function signature — see `printFunctionArguments`)
-	var localDecls: [String : Type] = [:]
+	var localDecls: [String : NiceType] = [:]
 	/// C-void callees (Nice claims non-void like `Promise`/`Any` while the
 	/// emitted C returns `void` — `async fun` without `return`). Pre-scanned
 	/// from declared returns; `valueType(Call)` reports these as `Void` so
@@ -127,7 +127,7 @@ class GenCxx {
 	var asyncFuncs: [String : Bool] = [:]
 	var asyncFuncsBuilt Bool = false
 	/// True when the declared C return is `void`
-	fun isVoidReturnType(funcType: Type): Bool { switch funcType {
+	fun isVoidReturnType(funcType: NiceType): Bool { switch funcType {
 			case Function(_, returns):
 				return stringifyType(returns) == 'void'
 			case _:
@@ -138,7 +138,7 @@ class GenCxx {
 	/// out of `argv_` — anything else (a foreign `@rename`d pointer typedef
 	/// such as `HANDLE`, a bitfield) has no argv form, so such a method stays
 	/// unboxed and a dynamic read keeps returning null exactly as before.
-	fun isThunkSafeType(t: Type): Bool {
+	fun isThunkSafeType(t: NiceType): Bool {
 		switch t {
 			case Nullable(inner):
 				return isThunkSafeType(inner)
@@ -178,7 +178,7 @@ class GenCxx {
 	/// signature with a non-argv-mappable type would not compile. Everything
 	/// else is a normal env-first fat value, so the existing F10.3 thunk
 	/// dispatcher handles it.
-	fun isBoxableMethod(mname: String?, funcType: Type, isAsync: Bool): Bool {
+	fun isBoxableMethod(mname: String?, funcType: NiceType, isAsync: Bool): Bool {
 		if mname == null {
 			return false
 		}
@@ -477,13 +477,12 @@ class GenCxx {
 				case Var(name, expr, dataType):
 					globalDecls.set(name, dataType)
 				case Const(name, expr, dataType):
-					globalDecls.set(name, dataType)
 			}
 		}
 
 		// D2 sentinel env for null-fat values (see Global variables section).
 		// Typed `Any` so pair assembly bridges via `(size_t)` (void* value).
-		globalDecls.set('hexaSentinelEnv', project.typer.typeAny)
+		globalDecls.set('hexaSentinelEnv', project.typeAny)
 		// Emit-time class renames FIRST (see `renameClassNamesEmit`): every
 		// name-keyed lookup done while printing must see the EMITTED names,
 		// not the pre-rename Nice ones.
@@ -516,11 +515,6 @@ class GenCxx {
 						// types.push('\n\tstatic \(stringifyType(dataType)) ' + name + '_;')
 						globalVariables.push('static \(stringifyType(dataType)) ' + e.name + '_$' + name + '_;\n')
 						// if (expr != null) out.push(' = ' + printExpression(expr))
-					case Const(name, expr, dataType):
-						// types.push('\n\tstatic void* ' + name + '_;')
-						// types.push('\n\tstatic \(stringifyType(dataType)) ' + name + '_;')
-						globalVariables.push('static \(stringifyType(dataType)) ' + e.name + '_$' + name + '_;\n')
-						// out.push(' = ' + printExpression(expr))
 				} }
 
 				// for (v in e.staticMethods) switch v {
@@ -616,11 +610,6 @@ class GenCxx {
 						// types.push('\n\tstatic \(stringifyType(dataType)) ' + name + '_;')
 						globalVariables.push('static \(stringifyType(dataType)) ' + e.name + '_$' + name + '_;\n')
 						// if (expr != null) out.push(' = ' + printExpression(expr))
-					case Const(name, expr, dataType):
-						// types.push('\n\tstatic void* ' + name + '_;')
-						// types.push('\n\tstatic \(stringifyType(dataType)) ' + name + '_;')
-						globalVariables.push('static \(stringifyType(dataType)) ' + e.name + '_$' + name + '_;\n')
-						// out.push(' = ' + printExpression(expr))
 				} }
 
 			for v in e.staticMethods { switch v {
@@ -722,8 +711,6 @@ class GenCxx {
 				// stubs to `Any_*` (see `stringifyType` `Generic` case)
 				for v in c.staticVars { switch v {
 						case Var(name, expr, dataType):
-							globalVariables.push('static \(stringifyType(dataType)) ' + c.name + '_$' + name + '_;\n')
-						case Const(name, expr, dataType):
 							globalVariables.push('static \(stringifyType(dataType)) ' + c.name + '_$' + name + '_;\n')
 					} }
 
@@ -902,7 +889,7 @@ class GenCxx {
 										var arraySize = ''
 
 										if let count = generics[1] {
-											arraySize = '[' + Type.stringify(count) + ']'
+											arraySize = '[' + NiceType.stringify(count) + ']'
 										} else {
 											arraySize = '[]'
 										}
@@ -915,34 +902,6 @@ class GenCxx {
 						// else
 						// types.push('\n\tAny_* ' + name + '_;')
 						// if (expr != null)
-						// out.push('\n\t\t\tthis.' + name + ' = ' + printExpression(expr) + '')
-					case Const(name, expr, dataType):
-						// S3b F1.6: `let`-bound function-typed fields double up too.
-						if isFatValueType(dataType) {
-							types.push('\n\t\(stringifyType(dataType)) ' + name + '$f_;')
-							types.push('\n\tvoid* ' + name + '$e_;')
-						} else {
-							types.push('\n\t\(stringifyType(dataType)) ' + name + '_;')
-						}
-
-						/*let name = switch c.dataType {
-							case ClassInstance(c):
-								//c.fieldRenames.includes(name)? name : name + '_'
-								let rename = c.fieldRenames[c.fieldNames.indexOf(name)]
-								if rename != null {
-									if name == 'key' {
-										console.log('~~~~~', name, rename)
-									}
-									rename
-								}
-
-								name
-							case _: name
-												}*/
-						// (S3b: the single push moved into the if/else above.)
-						// else
-						// types.push('\n\tAny_* ' + name + '_;')
-						// if (expr != null) // null if property
 						// out.push('\n\t\t\tthis.' + name + ' = ' + printExpression(expr) + '')
 				}
 			}
@@ -996,15 +955,6 @@ class GenCxx {
 												out.push('\t$this->' + fname + '_ = (' + fshape + ')(&HexaNone_);\n')
 											}
 										}
-									case Const(fname, fexpr, ftype):
-										if fexpr == null {
-											if isFatValueType(ftype) {
-												out.push('\t$this->' + fname + '$e_ = hexaSentinelEnv_;\n')
-											} else if isRcSlotType(ftype) {
-												let fshape = stringifyType(ftype)
-												out.push('\t$this->' + fname + '_ = (' + fshape + ')(&HexaNone_);\n')
-											}
-										}
 								} }
 
 								// Init fields
@@ -1040,23 +990,6 @@ class GenCxx {
 												}
 											} else {
 												// TODO
-											}
-										}
-									case Const(name, expr, dataType):
-										if expr != null {
-											// S3b F1.6: `let`-bound function-typed fields init BOTH halves.
-											// `Any` sources bridge via `fatPtrAs` (M1 compiles).
-											if isFatValueType(dataType) {
-												out.push('\t$this->' + name + '$f_ = ' + fatPtrAs(expr, dataType) + ';' + '\n')
-												out.push('\t$this->' + name + '$e_ = ' + fatEnvStr(expr) + ';' + '\n')
-											} else {
-												let savedStaticFc = inStaticInit
-												inStaticInit = true
-												noMetaHoist = true
-												let fInitC = printInitializer(dataType, expr)
-												noMetaHoist = false
-												inStaticInit = savedStaticFc
-												out.push('\t$this->' + name + '_ = ' + fInitC + ';' + '\n')
 											}
 										}
 								} }
@@ -1224,11 +1157,6 @@ class GenCxx {
 						globalVariables.push('static \(stringifyType(dataType)) ' + c.name + '_$' + name + '_;\n')
 						// types.push('\n\tstatic void* ' + name + '_;')
 						// if (expr != null) out.push(' = ' + printExpression(expr))
-					case Const(name, expr, dataType):
-						// types.push('\n\tstatic void* ' + name + '_;')
-						// types.push('\n\tstatic \(stringifyType(dataType)) ' + name + '_;')
-						globalVariables.push('static \(stringifyType(dataType)) ' + c.name + '_$' + name + '_;\n')
-						// out.push(' = ' + printExpression(expr))
 				} }
 
 				// for (v in c.staticMethods) switch v {
@@ -1253,13 +1181,10 @@ class GenCxx {
 				types.unshift(vtable.join(''))
 			} else {
 				var hnames: [String] = []
-				var htypes: [Type] = []
+				var htypes: [NiceType] = []
 
 				for v in c.vars { switch v {
 						case Var(n, _, t):
-							hnames.push(n)
-							htypes.push(t)
-						case Const(n, _, t):
 							hnames.push(n)
 							htypes.push(t)
 						case _:
@@ -1424,7 +1349,6 @@ class GenCxx {
 						}
 						let mb1 = metaBlock.length
 						let conv = printTypeConverter('v_', project.typer.typeAny, ft)
-						var conv = printTypeConverter('v_', project.typer.typeAny, ft)
 						// C-shape fallback: generic/inferred fields (e.g. Map's
 						// `nullValue = null`, later holding `V`) don't match a
 						// typer arm exactly — but their C slot is scalar. A raw
@@ -1546,7 +1470,7 @@ class GenCxx {
 									if mn == 'set', margs.length == 2, fargs.length == 2, idxSetBody == '' {
 										if stringifyType(fargs[0].dataType) == 'int32_t', not isFatValueType(fargs[1].dataType) {
 											let mbSet = metaBlock.length
-											let conv = printTypeConverter('v_', project.typer.typeAny, fargs[1].dataType)
+											let conv = printTypeConverter('v_', project.typeAny, fargs[1].dataType)
 
 											if metaBlock.length == mbSet, conv.indexOf('%') < 0 {
 												idxSetBody = 'self->_->set_(self, i_, ' + conv + ')'
@@ -1895,18 +1819,6 @@ class GenCxx {
 							metaBlock = savedMbSimple
 							out.push('\t' + e.name + '_$' + name + '_ = ' + initStrSimple + ';\n')
 						}
-					case Const(name, expr, dataType):
-						if (expr != null) {
-							let savedMbSimpleC = metaBlock
-							metaBlock = []
-							let initStrSimpleC = printInitializerStored(dataType, expr)
-
-							for line in metaBlock {
-								out.push('\t' + line + ';\n')
-							}
-							metaBlock = savedMbSimpleC
-							out.push('\t' + e.name + '_$' + name + '_ = ' + initStrSimpleC + ';\n')
-						}
 				} }
 		}
 
@@ -1924,18 +1836,6 @@ class GenCxx {
 							metaBlock = savedMbComplex
 							out.push('\t' + e.name + '_$' + name + '_ = ' + initStrComplex + ';\n')
 						}
-					case Const(name, expr, dataType):
-						if expr != null {
-							let savedMbComplexC = metaBlock
-							metaBlock = []
-							let initStrComplexC = printInitializerStored(dataType, expr)
-
-							for line in metaBlock {
-								out.push('\t' + line + ';\n')
-							}
-							metaBlock = savedMbComplexC
-							out.push('\t' + e.name + '_$' + name + '_ = ' + initStrComplexC + ';\n')
-						}
 				} }
 		}
 
@@ -1952,18 +1852,6 @@ class GenCxx {
 							}
 							metaBlock = savedMbClass
 							out.push('\t' + e.name + '_$' + name + '_ = ' + initStrClass + ';\n')
-						}
-					case Const(name, expr, dataType):
-						if expr != null {
-							let savedMbClassC = metaBlock
-							metaBlock = []
-							let initStrClassC = printInitializerStored(dataType, expr)
-
-							for line in metaBlock {
-								out.push('\t' + line + ';\n')
-							}
-							metaBlock = savedMbClassC
-							out.push('\t' + e.name + '_$' + name + '_ = ' + initStrClassC + ';\n')
 						}
 				} }
 		}
@@ -2005,7 +1893,7 @@ class GenCxx {
 									var arraySize = ''
 
 									if let count = generics[1] {
-										arraySize = '[' + Type.stringify(count) + ']'
+										arraySize = '[' + NiceType.stringify(count) + ']'
 									} else {
 										arraySize = '[]'
 									}
@@ -2017,7 +1905,7 @@ class GenCxx {
 									// interned. Fill at boot from `hexaInitNoneSlots_`.
 									if isNullSentinelType(generics[0]) {
 										if let count = generics[1] {
-											noneSlotInitLines.push('hexaFillNone_((void**)(&' + name + '_), (size_t)' + Type.stringify(count) + ');')
+											noneSlotInitLines.push('hexaFillNone_((void**)(&' + name + '_), (size_t)' + NiceType.stringify(count) + ');')
 										}
 									}
 
@@ -2155,54 +2043,6 @@ class GenCxx {
 					// if (expr != null) out.push(' = ' + printExpression(expr))
 					// TODO maybe not useful
 					// else out.push(' = null')
-				case Const(name, expr, dataType):
-					var exports = false
-
-					if let link = project.globalLink.get(g) {
-						if link.dllExport {
-							exports = true
-							dllExports.push(link.linkName ?? name)
-						}
-					}
-					// S3b F1.6: `let`-bound function-typed globals double up too.
-					if isFatValueType(dataType) {
-						let ptrType = stringifyType(dataType)
-						globalVariables.push((exports? '' : staticPrefix(name + '$ptr_')))
-						globalVariables.push(ptrType)
-						globalVariables.push(' ' + name + '$ptr_;
-')
-						globalVariables.push((exports? '' : staticPrefix(name + '$env_')) + 'void* ' + name + '$env_;
-')
-
-						if expr != null {
-							out.push('	' + name + '$ptr_ = ' + fatPtrAs(expr, dataType) + ';
-')
-							out.push('	' + name + '$env_ = ' + fatEnvStr(expr) + ';
-')
-						}
-					} else {
-						globalVariables.push((exports? '' : staticPrefix(name + '_')))
-						globalVariables.push(stringifyType(dataType))
-						globalVariables.push(' ' + name + '_;
-')
-
-						if expr != null {
-							let savedMbConst = metaBlock
-							metaBlock = []
-							let savedStatic = inStaticInit
-							inStaticInit = true
-							let initStrConst = printInitializer(dataType, expr)
-							inStaticInit = savedStatic
-
-							for line in metaBlock {
-								out.push('\t' + line + ';\n')
-							}
-							metaBlock = savedMbConst
-							out.push('\t' + name + '_ = ' + initStrConst + ';\n')
-						}
-					}
-					// types.push('void* ' + name + '_;\n')
-					// out.push('\n\tvar ' + name + ' = ' + printExpression(expr))
 			} }
 
 		if project.init.length > 1 {
@@ -2358,9 +2198,6 @@ class GenCxx {
 							out += ' = ' + printExpression(expr) + ';' // !to constructor
 						}
 						// += ;
-					case Const(name, expr, dataType):
-						out += '\n' + stringifyType(dataType) + ' _x' + e.name + '_' + name
-						out += ' = ' + printExpression(expr) + ';'
 				} }
 
 			for v in e.staticMethods { switch v { // TODO forward, auto args
@@ -2396,9 +2233,6 @@ class GenCxx {
 						t.push('\n ' + stringifyType(dataType) + ' _x' + name + ';')
 						// if (expr != null) out += ' = ' + printExpression(expr)
 						// t.push(';')
-					case Const(name, expr, dataType):
-						// t.push('\n ' + printType(type) + ' = ' + printExpression(expr) + ';')
-						t.push('\n ' + stringifyType(dataType) + ' _x' + name + ';')
 				} }
 
 			for v in c.methods { switch v {
@@ -2443,8 +2277,6 @@ class GenCxx {
 										if expr != null {
 											out += '\n _xthis->_x' + name + ' = ' + printExpression(expr) + ';'
 										}
-									case Const(name, expr, dataType):
-										out += '\n _xthis->_x' + name + ' = ' + printExpression(expr) + ';'
 								} }
 							out += '\n '
 							out += printStatement(expr) + '\n return _xthis;\n\};'
@@ -2481,7 +2313,7 @@ class GenCxx {
 	var reserved = []
 
 	// For `return value` conversions (like Bool to Any)
-	var currentReturnType: Type? = null
+	var currentReturnType: NiceType? = null
 	/// Set while printing an `async fun` body — makes `return` print as the
 	/// C++ coroutine keyword `co_return` (see `printFunctionBody`).
 	/// REDESIGN NOTE (#7, as-is for now): slated for removal with the C++
@@ -2567,9 +2399,9 @@ class GenCxx {
 
 	/// Real C/C++ `switch` labels only accept integral conditions — string,
 	/// pointer and enum-object scrutinees must use the if-else chain instead
-	fun isIntegralSwitch(t: Type?): Bool {
+	fun isIntegralSwitch(t: NiceType?): Bool {
 		if let t = t {
-			switch Type.unwrapNullable(t) {
+			switch NiceType.unwrapNullable(t) {
 				case ClassInstance(c, _): return [
 						'Bool', 'Int', 'Int8', 'Int16', 'Int32', 'Int64',
 						'UInt8', 'UInt16', 'UInt32', 'UInt64',
@@ -2667,11 +2499,6 @@ class GenCxx {
 
 				// TODO case New(e, args): return '' + printExpression(e) + '$new_' + printCallArguments(args)
 
-			case Const(name, expr, dataType):
-				// DROP THAT FREAKING Const ALREADY
-				return printStatement(Statement.Var(name, expr, dataType))
-				return stringifyType(dataType) + ' ' + name + '_' + (expr == null? '' : ' = ' + printTypeConverter(printExpression(expr), getType(expr), dataType))
-
 			case Var(name, expr, dataType):
 				// Declare for `cShape` — use nodes may lie about the C type
 				localDecls.set(name, dataType)
@@ -2708,7 +2535,7 @@ class GenCxx {
 
 						if typeClass.name == 'ArrayByValue' {
 							if let count = generics[1] {
-								arraySize = '[' + Type.stringify(count) + ']'
+								arraySize = '[' + NiceType.stringify(count) + ']'
 
 								switch count {
 									case Constant(value): {
@@ -3092,7 +2919,7 @@ class GenCxx {
 							if isBoxableFat(v) {
 								dynVal = 'Any_boxFatPair_((void(*)())(' + fatPtrStr(v) + '), ' + fatEnvStr(v) + ', ' + fatThunkStr(v) + ')'
 							} else {
-								if let objLit = printObjectAs(project.typer.typeAny, v) {
+								if let objLit = printObjectAs(project.typeAny, v) {
 									dynVal = objLit
 								} else {
 									dynVal = printToAnyConverter(printExpression(v), getType(v))
@@ -3148,7 +2975,7 @@ class GenCxx {
 							if isStrKey {
 								var dynVal = printToAnyConverter(printExpression(v), getType(v))
 
-								if let objLit = printObjectAs(project.typer.typeAny, v) {
+								if let objLit = printObjectAs(project.typeAny, v) {
 									dynVal = objLit
 								} else if isBoxableFat(v) {
 									dynVal = 'Any_boxFatPair_((void(*)())(' + fatPtrStr(v) + '), ' + fatEnvStr(v) + ', ' + fatThunkStr(v) + ')'
@@ -3195,14 +3022,14 @@ class GenCxx {
 							return 'Any_indexSet_((Any_*)(' + printExpression(expr) + '), ' + printToAnyConverter(printExpression(index), idxT) + ', ' + dynVal2 + ')'
 						}
 
-						switch Type.unwrapNullable(exprType) {
+						switch NiceType.unwrapNullable(exprType) {
 							case ClassInstance(kind, generic):
 								// Containers with a `set` method (Array, Map)
 								// write through it — raw `expr[i] = v` is only
 								// for pointer shaped storage
 								if kind.fields.get('set') == ClassTypeField.Method {
-									var keyType = project.typer.typeInt
-									var valueType: Type? = null
+									var keyType = project.typeInt
+									var valueType: NiceType? = null
 
 									if kind.name != 'Array' {
 										if let g = generic, g.length > 1 {
@@ -3229,18 +3056,18 @@ class GenCxx {
 									return printExpression(Expression.Call(
 											Expression.Dot(expr, 'set', null /*TODO*/),
 											[key, value],
-											project.typer.typeVoid,
+											project.typeVoid,
 											CallKind.VirtualMethod,
 											[]
 										))
 								}
 
-								return printExpression(expr) + '[' + printTypeConverter(printExpression(index), getType(index), project.typer.typeInt) + ']'
+								return printExpression(expr) + '[' + printTypeConverter(printExpression(index), getType(index), project.typeInt) + ']'
 								+ ' = ' + printExpression(v)
 							case _:
 						}
 
-						return printExpression(expr) + '[' + printTypeConverter(printExpression(index), getType(index), project.typer.typeInt) + ']'
+						return printExpression(expr) + '[' + printTypeConverter(printExpression(index), getType(index), project.typeInt) + ']'
 						+ ' = ' + printExpression(v)
 				}
 				return printExpression(a) + ' = ' + printInitializerStored(getType(a), v)
@@ -3357,10 +3184,10 @@ class GenCxx {
 
 								// `storage[index] += string`
 								return '_$\(tempStorage)->_->set_(_$\(tempStorage), _$\(tempIndex), String_$combine_(_$\(tempStorage)->_->get_(_$\(tempStorage), _$\(tempIndex)), '
-								+ printTypeConverter(printExpression(value), valueType(value), project.typer.typeString) + '))'
+								+ printTypeConverter(printExpression(value), valueType(value), project.typeString) + '))'
 							}
 					}
-					return printExpression(a) + ' = String_$combine_(' + printExpression(a) + ', ' + printTypeConverter(printExpression(value), valueType(value), project.typer.typeString) + ')'
+					return printExpression(a) + ' = String_$combine_(' + printExpression(a) + ', ' + printTypeConverter(printExpression(value), valueType(value), project.typeString) + ')'
 				}
 				return printExpression(a) + ' ' + Token.stringify(op) + '= ' + printExpression(value)
 
@@ -3633,7 +3460,53 @@ class GenCxx {
 		}
 	}
 
-	fun hexaRestElement(exp: [Type]): Type? {
+	fun slotStr(slot: NiceSlot): String { switch slot {
+			case Local(name, t): return printExpression(Expression.Ident(name, t))
+			case Static(parent, name, _): return parent.name + '_$' + name + '_'
+			case EnumStatic(parent, name, _): return parent.name + '_$' + name + '_'
+			case ComplexEnumStatic(parent, name, _): return parent.name + '_$' + name + '_'
+		} return '' }
+
+	fun slotEnvStr(slot: NiceSlot): String { switch slot {
+			case Local(name, t): return fatEnvStr(Expression.Ident(name, t))
+			case Static(_, _, _): return 'hexaSentinelEnv_'
+			case EnumStatic(_, _, _): return 'hexaSentinelEnv_'
+			case ComplexEnumStatic(_, _, _): return 'hexaSentinelEnv_'
+		} return 'hexaSentinelEnv_' }
+
+	fun slotType(slot: NiceSlot): NiceType? { switch slot {
+			case Local(name, t):
+				if let declared = localDecls.get(name) {
+					return declared
+				}
+
+				if let g = globalDecls.get(name) {
+					return g
+				}
+				return t
+			case Static(_, _, t): return t
+			case EnumStatic(_, _, t): return t
+			case ComplexEnumStatic(_, _, t): return t
+		} return null }
+
+	fun classIsBuiltin(c: NiceClass, which: NiceBuiltin): Bool {
+		if c == null {
+			return false
+		}
+
+		if c.builtin == which {
+			return true
+		}
+
+		if let t = c.instanceOf {
+			if t.builtin == which {
+				return true
+			}
+		}
+		return false
+	}
+
+	fun hexaRestElement(exp: [NiceType]): NiceType? {
 		if exp.length == 0 { return null }
 
 		switch exp[exp.length - 1] {
@@ -3647,7 +3520,7 @@ class GenCxx {
 	fun arraySpreadInner(arg: Expression): Expression? {
 		switch arg {
 			case Spread(inner):
-				switch Type.unwrapNullable(valueType(inner)) {
+				switch NiceType.unwrapNullable(valueType(inner)) {
 					case ClassInstance(classType, _):
 						if classType.name == 'Array' { return inner }
 					case _:
@@ -3667,7 +3540,7 @@ class GenCxx {
 			case _:
 		} return false }
 
-	fun printHexaRestCall(args: [Expression], exp: [Type], restElem: Type, me: String?): String {
+	fun printHexaRestCall(args: [Expression], exp: [NiceType], restElem: NiceType, me: String?): String {
 		// Hexa ABI `(fixed..., count, ptr)` — plain C stack array, no `Array` object.
 		let fixedCount = exp.length - 1
 		let prefix: [String] = []
@@ -3700,9 +3573,9 @@ class GenCxx {
 					}
 				}
 				if let inner = arraySpreadInner(a) {
-					var arrayElem: Type = project.typer.typeAny
+					var arrayElem: NiceType = project.typeAny
 
-					switch Type.unwrapNullable(valueType(inner)) {
+					switch NiceType.unwrapNullable(valueType(inner)) {
 						case ClassInstance(_, generic):
 							if generic != null, generic.length == 1 {
 								if let first = generic[0] { arrayElem = first }
@@ -3714,7 +3587,7 @@ class GenCxx {
 					let restC = stringifyType(restElem)
 
 					if elemC != restC {
-						throw 'Spread `...array` of element type `' + Type.stringify(arrayElem) + '` (`' + elemC + '`) cannot feed the rest parameter of element type `' + Type.stringify(restElem) + '` (`' + restC + '`)'
+						throw 'Spread `...array` of element type `' + NiceType.stringify(arrayElem) + '` (`' + elemC + '`) cannot feed the rest parameter of element type `' + NiceType.stringify(restElem) + '` (`' + restC + '`)'
 					}
 
 					if args.length - 1 > fixedCount {
@@ -3786,7 +3659,7 @@ class GenCxx {
 		return '(' + prefix.join(', ') + ') '
 	}
 
-	fun printCallArguments(args: [Expression], expects: [Type]? = null) {
+	fun printCallArguments(args: [Expression], expects: [NiceType]? = null) {
 		if let exp = expects {
 			// Hexa rest `...x: T` (no @nativeVariadic) is `(count, ptr)` — stack array.
 			if let restElem = hexaRestElement(exp) {
@@ -3879,7 +3752,7 @@ class GenCxx {
 	/// Statement calls carry `expects` from the normalizer — an EMPTY list
 	/// (callee type unknown at typing time) must fall back to the callee's
 	/// function type or arguments never convert and optional ones never pad
-	fun expectsOrDerived(expects: [Type]?, callee: Expression): [Type]? {
+	fun expectsOrDerived(expects: [NiceType]?, callee: Expression): [NiceType]? {
 		if let exp = expects, exp.length > 0 {
 			return exp
 		}
@@ -3890,11 +3763,11 @@ class GenCxx {
 	/// Body-less `declare fun` expects fallback (D8-style, small). `declareTypes`
 	/// is filled at normalize time keyed by the renamed Nice name; body-less
 	/// declares have no Nice `globalFuncs` entry to read from.
-	fun declareExpects(name: String): [Type]? {
+	fun declareExpects(name: String): [NiceType]? {
 		if let dt = project.declareTypes.get(name) {
 			switch dt {
 				case Function(args, returns, variadic):
-					let out: [Type] = []
+					let out: [NiceType] = []
 
 					for a in args {
 						out.push(a.dataType)
@@ -3910,10 +3783,10 @@ class GenCxx {
 
 	/// Expected argument types of a callee — expression-level `Call` nodes
 	/// carry no `expects`, so derive them from the callee's function type
-	fun callExpects(callee: Expression): [Type]? {
+	fun callExpects(callee: Expression): [NiceType]? {
 		switch getType(callee) {
 			case Function(args, returns, variadic):
-				let out: [Type] = []
+				let out: [NiceType] = []
 
 				for a in args {
 					out.push(a.dataType)
@@ -3934,7 +3807,7 @@ class GenCxx {
 							if gname == name {
 								switch funcType {
 									case Function(args, returns, variadic):
-										let out: [Type] = []
+										let out: [NiceType] = []
 
 										for a in args {
 											out.push(a.dataType)
@@ -3960,7 +3833,7 @@ class GenCxx {
 
 	/// Expression-Call expects from the Normalizer field (D8); falls back to
 	/// `callExpects` derivation for desugared calls (empty field) and safety.
-	fun exprCallExpects(fieldExpects: [Type], callee: Expression): [Type]? {
+	fun exprCallExpects(fieldExpects: [NiceType], callee: Expression): [NiceType]? {
 		if fieldExpects.length > 0 {
 			return fieldExpects
 		}
@@ -3970,7 +3843,7 @@ class GenCxx {
 
 	/// Constructor parameter types of the emitted `Name_$new_` — looked up in
 	/// the nice classes on demand (safe regardless of class processing order)
-	fun constructorExpects(className: String): [Type]? {
+	fun constructorExpects(className: String): [NiceType]? {
 		for c in project.classes {
 			if omitPointer(stringifyType(c.classType)) == className {
 				for m in c.methods {
@@ -3979,7 +3852,7 @@ class GenCxx {
 							if name == null or name == 'new' {
 								switch funcType {
 									case Function(args, returns, variadic):
-										let out: [Type] = []
+										let out: [NiceType] = []
 
 										for a in args {
 											out.push(a.dataType)
@@ -4033,7 +3906,7 @@ class GenCxx {
 	}
 
 	/// Instance type of `base`'s helper (`Env$N`), or null when empty/captureless.
-	fun closureEnvType(base: String): Type? {
+	fun closureEnvType(base: String): NiceType? {
 		let suffix = base.substr(8, base.length - 8)
 		let envClass = 'Env$' + suffix
 
@@ -4053,6 +3926,8 @@ class GenCxx {
 	/// no closure arrays per trace).
 	fun fatPtrStr(e: Expression): String { switch e {
 			case Parenthesis(inner):
+				return fatPtrStr(inner)
+			case ImplicitCast(inner, _, _):
 				return fatPtrStr(inner)
 			case Ident(name, _):
 				// Dropped creation (field/global/var initializers): the local twin
@@ -4119,6 +3994,8 @@ class GenCxx {
 	/// pair half, sentinel, or plain-global wrapper env). See `fatPtrStr`.
 	fun fatEnvStr(e: Expression): String { switch e {
 			case Parenthesis(inner):
+				return fatEnvStr(inner)
+			case ImplicitCast(inner, _, _):
 				return fatEnvStr(inner)
 			case Ident(name, _):
 				if let base = closureBaseName(e) {
@@ -4215,7 +4092,7 @@ class GenCxx {
 
 	/// S3b: source function type behind a fat value (for call-site casts).
 	/// `null` when there is no meaningful source (Null → nullptr needs none).
-	fun fatValueType(e: Expression): Type? { switch e {
+	fun fatValueType(e: Expression): NiceType? { switch e {
 			case Ident(name, _):
 				if closureBaseName(e) != null {
 					return valueType(e)
@@ -4332,12 +4209,12 @@ class GenCxx {
 	/// behind an interface-typed expression may be an `AnyObject` bag
 	/// (Any-typed literals, JSON.parse materialization) OR a DECL-ordered
 	/// interface struct, so member access must discriminate at runtime.
-	fun isInterfaceType(t: Type?): Bool {
+	fun isInterfaceType(t: NiceType?): Bool {
 		if t == null {
 			return false
 		}
 
-		switch Type.unwrapNullable(t) {
+		switch NiceType.unwrapNullable(t) {
 			case Class(kind):
 				return kind.kind == ClassKind.Interface
 			case ClassInstance(kind, _):
@@ -4367,7 +4244,7 @@ class GenCxx {
 	/// boxed pair (F10.3 dynamic slot / fatPtrStr+fatEnvStr unbox it).
 	/// The receiver hoists once — chains would otherwise multiply-emit the
 	/// whole discrimination (4 reads per level).
-	fun printIfaceField(base: Expression, name: String, memberT: Type?): String {
+	fun printIfaceField(base: Expression, name: String, memberT: NiceType?): String {
 		let rT = stringifyType(valueType(base))
 		let iht = tempId++
 		let itmp = '_$ib' + iht
@@ -4420,7 +4297,7 @@ class GenCxx {
 	/// slot store (fat members write the `$f_`/`$e_` halves from the boxed
 	/// pair). Returns a `(void)0` statement — the metaBlock carries the
 	/// real work (Assignop dynamic-arm pattern).
-	fun printIfaceAssign(expr: Expression, name: String, memberT: Type?, v: Expression): String {
+	fun printIfaceAssign(expr: Expression, name: String, memberT: NiceType?, v: Expression): String {
 		let rT = stringifyType(valueType(expr))
 		let iat = tempId++
 		let btmp = '_$ia' + iat
@@ -4429,7 +4306,7 @@ class GenCxx {
 		let cc = String.fromCharCode(125)
 		let q = String.fromCharCode(34)
 		var ifaceVal = printToAnyConverter(printExpression(v), getType(v))
-		var destT = project.typer.typeAny
+		var destT = project.typeAny
 
 		if let objLit = printObjectAs(project.typer.typeAny, v) {
 		if let mt = memberT {
@@ -4489,7 +4366,7 @@ class GenCxx {
 	/// the pair; F10.3); other dynamics bridge through `size_t` with sentinel
 	/// env (M1: compiles). Pure receivers evaluate inline (3 harmless pure
 	/// reads); effectful ones hoist to a metaBlock temp (single eval).
-	fun fatPtrAs(e: Expression, toT: Type): String {
+	fun fatPtrAs(e: Expression, toT: NiceType): String {
 		let p = fatPtrStr(e)
 
 		// S3b: dynamic (`Any`) to fat-typedef needs an explicit bridge —
@@ -4543,7 +4420,7 @@ class GenCxx {
 	var fatBridgeCache: [String : String] = [:]
 	var fatBridgeCount Int = 0
 
-	fun fatBridgeFor(e: Expression, toT: Type, envFromClosure: Bool = false): String? {
+	fun fatBridgeFor(e: Expression, toT: NiceType, envFromClosure: Bool = false): String? {
 		if closureBaseName(e) == null {
 			return null
 		}
@@ -4742,9 +4619,9 @@ class GenCxx {
 	var thinWrapperCache: [String : String] = [:]
 	/// S3b: plain-global function type lookup (for wrapper pairs). Cached;
 	/// null unless `name` is a module-level `globalFunc` (never a closure).
-	var globalFuncTypeCache: [String : Type?] = [:]
+	var globalFuncTypeCache: [String : NiceType?] = [:]
 	var globalFuncTypeCacheDone: [String : Bool] = [:]
-	fun globalFuncType(name: String): Type? {
+	fun globalFuncType(name: String): NiceType? {
 		if let done = globalFuncTypeCacheDone.get(name) {
 			return globalFuncTypeCache.get(name)
 		}
@@ -4838,7 +4715,7 @@ class GenCxx {
 		}
 		// Look up the plain global's signature to mirror it (fat, env-first,
 		// env ignored).
-		var ftype: Type? = null
+		var ftype: NiceType? = null
 		for g in project.globalFuncs { switch g {
 				case Function(gname, _, _, _, gfuncType, _, _):
 					if gname == funcName {
@@ -4846,8 +4723,8 @@ class GenCxx {
 					}
 			} }
 		let ft = ftype as!Type
-		var fargs: [FunctionArgument] = []
-		var frets: Type = project.typer.typeAny
+		var fargs: [NiceFunctionArgument] = []
+		var frets: NiceType = project.typeAny
 
 		switch ft {
 			case Function(fa, fr, _):
@@ -4879,7 +4756,7 @@ class GenCxx {
 	/// S3b: which member a Dot refers to (`Variable` field vs `Method` vs none).
 	/// Centralizes the static/dynamic/struct exclusions so every Dot site
 	/// agrees: only Variable fields of real classes carry fat pairs.
-	fun dotFieldKind(base: Expression, name: String): ClassTypeField? {
+	fun dotFieldKind(base: Expression, name: String): NiceMemberKind? {
 		switch base {
 			case Ident(id, _):
 				if id.charAt(0) == id.charAt(0).toUpperCase(), not id.startsWith('_'), not id.startsWith('$') {
@@ -4912,21 +4789,21 @@ class GenCxx {
 		// (e.g. HitBox handlers) — `fieldNames` is canonical for those.
 		switch bt {
 			case ClassInstance(kind, _):
-				if kind.fields.get(name) == ClassTypeField.Method {
-					return ClassTypeField.Method
+				if kind.fields.get(name) == NiceMemberKind.Method {
+					return NiceMemberKind.Method
 				}
 
 				if kind.fieldNames.includes(name) {
-					return ClassTypeField.Variable
+					return NiceMemberKind.Variable
 				}
 				return null
 			case Class(kind):
-				if kind.fields.get(name) == ClassTypeField.Method {
-					return ClassTypeField.Method
+				if kind.fields.get(name) == NiceMemberKind.Method {
+					return NiceMemberKind.Method
 				}
 
 				if kind.fieldNames.includes(name) {
-					return ClassTypeField.Variable
+					return NiceMemberKind.Variable
 				}
 				return null
 			case _:
@@ -4938,8 +4815,8 @@ class GenCxx {
 	/// Methods live in the vtable (F6), statics stay thin, dynamic receivers
 	/// route via reflection, and inline structs emit single members (their
 	/// calls pass the env explicitly instead — see printStructDotCall).
-	fun isFatFieldDot(base: Expression, name: String, memberType: Type?): Bool {
-		if dotFieldKind(base, name) != ClassTypeField.Variable {
+	fun isFatFieldDot(base: Expression, name: String, memberType: NiceType?): Bool {
+		if dotFieldKind(base, name) != NiceMemberKind.Variable {
 			return false
 		}
 		return isFatValueType(memberType)
@@ -5022,7 +4899,7 @@ class GenCxx {
 	/// S3b: pair call `ptr_(env_, args...)` reusing `printCallArguments` for
 	/// the original args (markers/void-drop/pad/conversions intact) and
 	/// splicing the env first. `ptr`/`env` are pre-printed C halves.
-	fun printFatValueCall(callee: Expression, args: [Expression], expects: [Type]?): String {
+	fun printFatValueCall(callee: Expression, args: [Expression], expects: [NiceType]?): String {
 		var ptr = ''
 		var env = ''
 
@@ -5058,16 +4935,16 @@ class GenCxx {
 		}
 		return ptr + '(' + env + ', ' + inner + ') '
 	}
-	fun printClosureFatCall(callee: Expression, args: [Expression], expects: [Type]?): String {
+	fun printClosureFatCall(callee: Expression, args: [Expression], expects: [NiceType]?): String {
 		let base = closureBaseName(callee) as!String
 		let fatName = base + '_'
 		let suffix = base.substr(8, base.length - 8)
-		var envType: Type = project.typer.typeAny
-		var envExpr: Expression = Expression.Ident('hexaSentinelEnv', project.typer.typeAny)
+		var envType: NiceType = project.typeAny
+		var envExpr: Expression = Expression.Ident('hexaSentinelEnv', project.typeAny)
 
 		if currentFatFn != null, currentFatFn == base {
 			// Self-recursion: thread the current `$env`, not any slot.
-			envExpr = Expression.Ident('$env', project.typer.typeAny)
+			envExpr = Expression.Ident('$env', project.typeAny)
 		} else if closureHasEnv(base) {
 			// Direct calls use the GLOBAL twin (always in scope; identical to
 			// S2 semantics — sequential immediate use stays correct). Pair
@@ -5082,9 +4959,9 @@ class GenCxx {
 			envExpr = Expression.Ident(envGlobal, envType)
 		}
 		let origExpects = expectsOrDerived(expects, callee)
-		var newExpects: [Type]? = null
+		var newExpects: [NiceType]? = null
 		if let oe = origExpects {
-			let ne: [Type] = [envType]
+			let ne: [NiceType] = [envType]
 
 			for t in oe {
 				ne.push(t)
@@ -5105,11 +4982,11 @@ class GenCxx {
 	/// return +1, env borrowed; missing->null-Any/0, extras ignored). Emitted
 	/// for every lifted `closure$N` (even empty ones, env ignored) so every
 	/// function-typed value is uniformly Any-callable.
-	fun printClosureThunk(cName: String, funcType: Type, withEnv: Bool = true, envCast: String = '', skipFirst: Bool = true, defaults: [Expression] = []): String {
+	fun printClosureThunk(cName: String, funcType: NiceType, withEnv: Bool = true, envCast: String = '', skipFirst: Bool = true, defaults: [Expression] = []): String {
 		let base = cName.substr(0, cName.length - 1)
 		let thunk = base + '$call_'
-		var fargs: [FunctionArgument] = []
-		var frets: Type = project.typer.typeAny
+		var fargs: [NiceFunctionArgument] = []
+		var frets: NiceType = project.typeAny
 		var thunkPre: [String] = []
 
 		switch funcType {
@@ -5321,11 +5198,11 @@ class GenCxx {
 	/// closure whose params stayed `Any` (index 0 arrives as `nullptr`,
 	/// floats as pointer bits, `Bool_` as 0/1).
 	var dynFatKeys: [String] = []
-	var dynFatTypes: [Type] = []
+	var dynFatTypes: [NiceType] = []
 
 	/// Does one C value of type `t` have a total `Any` box/unbox (the D7 set)?
 	/// Nested fat params and `void` do not — they keep the legacy raw cast.
-	fun isDynFatSafe(t: Type): Bool {
+	fun isDynFatSafe(t: NiceType): Bool {
 		switch t {
 			case Nullable(inner):
 				return isDynFatSafe(inner)
@@ -5359,7 +5236,7 @@ class GenCxx {
 	}
 
 	/// Whole-signature gate for `dynfat$N_` (params AND return must cross).
-	fun isDynFatSignature(t: Type): Bool {
+	fun isDynFatSignature(t: NiceType): Bool {
 		switch t {
 			case Function(args, returns):
 				for a in args {
@@ -5386,7 +5263,7 @@ class GenCxx {
 
 	/// Cache key: the C shapes (never the minted `_$N` typedef — it may not
 	/// exist yet when the adapter is requested).
-	fun dynFatKey(t: Type): String {
+	fun dynFatKey(t: NiceType): String {
 		switch t {
 			case Function(args, returns):
 				let parts: [String] = []
@@ -5402,7 +5279,7 @@ class GenCxx {
 
 	/// Name of the adapter for fat type `t` (registers it for emission), or
 	/// null when the signature cannot cross the argv ABI.
-	fun dynFatAdapterName(t: Type): String? {
+	fun dynFatAdapterName(t: NiceType): String? {
 		if not isDynFatSignature(t) {
 			return null
 		}
@@ -5420,7 +5297,7 @@ class GenCxx {
 
 	/// Register the adapters the thunk bodies printed right after the adapter
 	/// section need (`printFatPairGlobalThunks` cannot register its own).
-	fun seedDynFat(t: Type) {
+	fun seedDynFat(t: NiceType) {
 		switch t {
 			case Function(args, _):
 				for a in args {
@@ -5479,8 +5356,8 @@ class GenCxx {
 
 	/// C signature of adapter `idx` (shared by the declaration and the body).
 	fun dynFatSignatureStr(idx: Int): String {
-		var fargs: [FunctionArgument] = []
-		var frets: Type = project.typer.typeAny
+		var fargs: [NiceFunctionArgument] = []
+		var frets: NiceType = project.typeAny
 
 		switch dynFatTypes[idx] {
 			case Function(fa, fr, _):
@@ -5497,8 +5374,8 @@ class GenCxx {
 
 	/// Did `printToAnyConverter` mint a fresh box we own (release at exit) or
 	/// pass a borrowed pointer/`Any` through (never release)?
-	fun isDynFatOwnedBox(t: Type): Bool {
 		if t == project.typer.typeAny {
+	fun isDynFatOwnedBox(t: NiceType): Bool {
 			return false
 		}
 		let s = stringifyType(t)
@@ -5509,12 +5386,12 @@ class GenCxx {
 		return true
 	}
 
-	fun printDynFatAdapter(idx: Int, t: Type): String {
+	fun printDynFatAdapter(idx: Int, t: NiceType): String {
 		let lb = String.fromCharCode(123)
 		let rb = String.fromCharCode(125)
 		let nl = String.fromCharCode(10)
-		var fargs: [FunctionArgument] = []
-		var frets: Type = project.typer.typeAny
+		var fargs: [NiceFunctionArgument] = []
+		var frets: NiceType = project.typeAny
 
 		switch t {
 			case Function(fa, fr, _):
@@ -5567,7 +5444,7 @@ class GenCxx {
 			r += '\tif (fc_ != nullptr) fc_(fp_, ' + fargs.length + ', ' + argvUse + ');' + nl
 		} else {
 			r += '\tAny_* res_ = (fc_ != nullptr) ? fc_(fp_, ' + fargs.length + ', ' + argvUse + ') : nullptr;' + nl
-			r += '\treturn ' + printTypeConverter('res_', project.typer.typeAny, frets) + ';' + nl
+			r += '\treturn ' + printTypeConverter('res_', project.typeAny, frets) + ';' + nl
 		}
 		r += rb + nl + nl
 		return r
@@ -5580,9 +5457,9 @@ class GenCxx {
 	/// real halves. With one emitted per signature, every box site supplies a
 	/// `call_` and the per-signature adapted dispatch needs no impl registry.
 	var argvApplyKeys: [String] = []
-	var argvApplyTypes: [Type] = []
+	var argvApplyTypes: [NiceType] = []
 
-	fun argvApplyName(t: Type): String? {
+	fun argvApplyName(t: NiceType): String? {
 		if not isDynFatSignature(t) {
 			return null
 		}
@@ -5605,9 +5482,9 @@ class GenCxx {
 	}
 
 	var argvApplyNoEnvKeys: [String] = []
-	var argvApplyNoEnvTypes: [Type] = []
+	var argvApplyNoEnvTypes: [NiceType] = []
 
-	fun argvApplyNoEnvName(t: Type): String? {
+	fun argvApplyNoEnvName(t: NiceType): String? {
 		if not isDynFatSignature(t) {
 			return null
 		}
@@ -5627,9 +5504,9 @@ class GenCxx {
 		return 'Any_* argvapplyNE$' + idx + '_(struct FatPair_* self_, int32_t argc_, Any_** argv_)'
 	}
 
-	fun fatFnTypeStrNoEnv(t: Type): String {
-		var fargs: [FunctionArgument] = []
-		var frets: Type = project.typer.typeAny
+	fun fatFnTypeStrNoEnv(t: NiceType): String {
+		var fargs: [NiceFunctionArgument] = []
+		var frets: NiceType = project.typeAny
 
 		switch t {
 			case Function(fa, fr, _):
@@ -5645,12 +5522,12 @@ class GenCxx {
 		return '(' + stringifyType(frets) + ' (' + defaultCallingConvention + '*)(' + params + '))'
 	}
 
-	fun printArgvApplyNoEnvAdapter(idx: Int, t: Type): String {
+	fun printArgvApplyNoEnvAdapter(idx: Int, t: NiceType): String {
 		let lb = String.fromCharCode(123)
 		let rb = String.fromCharCode(125)
 		let nl = String.fromCharCode(10)
-		var fargs: [FunctionArgument] = []
-		var frets: Type = project.typer.typeAny
+		var fargs: [NiceFunctionArgument] = []
+		var frets: NiceType = project.typeAny
 
 		switch t {
 			case Function(fa, fr, _):
@@ -5679,7 +5556,7 @@ class GenCxx {
 	}
 
 	/// `Any` -> one C value of type `t` (inverse of `printToAnyConverter`).
-	fun unboxAnyToStr(x: String, t: Type): String {
+	fun unboxAnyToStr(x: String, t: NiceType): String {
 		let s = stringifyType(t)
 
 		if s.endsWith('*') {
@@ -5718,9 +5595,9 @@ class GenCxx {
 
 	/// Static fat type of `t` as a C function-pointer type (env-first, the
 	/// closure ABI), built from parts — never `stringifyType(Function)`.
-	fun fatFnTypeStr(t: Type): String {
-		var fargs: [FunctionArgument] = []
-		var frets: Type = project.typer.typeAny
+	fun fatFnTypeStr(t: NiceType): String {
+		var fargs: [NiceFunctionArgument] = []
+		var frets: NiceType = project.typeAny
 
 		switch t {
 			case Function(fa, fr, _):
@@ -5735,12 +5612,12 @@ class GenCxx {
 		return '(' + stringifyType(frets) + ' (' + defaultCallingConvention + '*)(' + params + '))'
 	}
 
-	fun printArgvApplyAdapter(idx: Int, t: Type): String {
+	fun printArgvApplyAdapter(idx: Int, t: NiceType): String {
 		let lb = String.fromCharCode(123)
 		let rb = String.fromCharCode(125)
 		let nl = String.fromCharCode(10)
-		var fargs: [FunctionArgument] = []
-		var frets: Type = project.typer.typeAny
+		var fargs: [NiceFunctionArgument] = []
+		var frets: NiceType = project.typeAny
 
 		switch t {
 			case Function(fa, fr, _):
@@ -6027,6 +5904,8 @@ class GenCxx {
 		r += 'static uint8_t AnyObject_hiddenHas_(void* self_, struct String_* k_) ' + lb + ' if (self_ == nullptr || k_ == nullptr) return (uint8_t)0; return (uint8_t)(Any_objectFind_((AnyObject_*)(self_), k_) >= (int32_t)0); ' + rb + nl
 		r += 'static void AnyObject_hiddenDelete_(void* self_, struct String_* k_);' + nl
 		r += 'static void AnyObject_hiddenDelete_(void* self_, struct String_* k_) ' + lb + ' if (self_ == nullptr || k_ == nullptr) return; AnyObject_* o_ = (AnyObject_*)(self_); int32_t at_ = Any_objectFind_(o_, k_); if (at_ < (int32_t)0) return; Any_* oldv_ = o_->entries_[at_].v_; String_* oldk_ = o_->entries_[at_].k_; for (int32_t i_ = at_; i_ + (int32_t)1 < o_->count_; i_++) o_->entries_[i_] = o_->entries_[i_ + (int32_t)1]; o_->count_--; o_->entries_[o_->count_].k_ = nullptr; o_->entries_[o_->count_].v_ = nullptr; if (oldv_ != nullptr) hexaUnref((void*)oldv_); if (oldk_ != nullptr) hexaUnref((void*)oldk_); ' + rb + nl
+		r += 'static void AnyObject_hiddenDestroy_(void* self_);' + nl
+		r += 'static void AnyObject_hiddenDestroy_(void* self_) ' + lb + ' if (self_ == nullptr) return; AnyObject_* o_ = (AnyObject_*)(self_); for (int32_t i_ = (int32_t)0; i_ < o_->count_; i_++) ' + lb + ' if (o_->entries_[i_].k_ != nullptr) hexaUnref((void*)(o_->entries_[i_].k_)); if (o_->entries_[i_].v_ != nullptr) hexaUnref((void*)(o_->entries_[i_].v_)); ' + rb + ' if (o_->entries_ != nullptr) HEXA_FREE(o_->entries_, (size_t)0); o_->entries_ = nullptr; o_->count_ = (int32_t)0; o_->cap_ = (int32_t)0; ' + rb + nl
 		r += 'static struct String_* AnyObject_hiddenKeyAt_(void* self_, int32_t i_);' + nl
 		r += 'static struct String_* AnyObject_hiddenKeyAt_(void* self_, int32_t i_) ' + lb + ' if (self_ == nullptr || i_ < (int32_t)0) return nullptr; AnyObject_* o_ = (AnyObject_*)(self_); if (i_ >= o_->count_) return nullptr; return o_->entries_[i_].k_; ' + rb + nl
 		r += 'static int32_t AnyObject_hiddenKeyCount_(void* self_);' + nl
@@ -6315,7 +6194,6 @@ class GenCxx {
 		// dozens of times per second inside ordinary allocation — that is a
 		// multi-second stall, not a saving.
 		var r = '// F11 live-object census (walks the intrusive in-use pads; D6)' + nl
-		r += 'static void hexaSweepCensus(void) ' + lb + ' size_t live_ = hexaLiveNum_; size_t zero_ = (size_t)0; size_t null_ = (size_t)0; size_t stringLive_ = (size_t)0; size_t stringBytes_ = (size_t)0; for (size_t gi_ = (size_t)0; gi_ < HEXA_GROUP_COUNT; gi_++) ' + lb + ' for (struct HexaPad_* d_ = hexaGroups_[gi_].inUse_; d_ != nullptr; d_ = d_->next_) ' + lb + ' void* p_ = hexaChunkBaseIn_(d_, gi_); const void* tag_ = ((const void**)(p_))[0]; if (tag_ == nullptr) ' + lb + ' null_++; continue; ' + rb + ' if (tag_ == (const void*)(&String__$)) ' + lb + ' stringLive_++; stringBytes_ += (size_t)(((String_*)(p_))->bytesLength_); ' + rb + ' if (((const struct HexaHeader_*)(p_))->rc_ == (int32_t)0) zero_++; ' + rb + ' ' + rb + ' FILE* f_ = fopen("sweep-census.log", "a"); if (f_ != nullptr) ' + lb + ' fprintf(f_, "sweep-census live=%llu zero=%llu nullTag=%llu stringLive=%llu stringBytes=%llu", (unsigned long long)live_, (unsigned long long)zero_, (unsigned long long)null_, (unsigned long long)stringLive_, (unsigned long long)stringBytes_); fputc(10, f_); fclose(f_); ' + rb + rb + nl
 		return r
 	}
 
@@ -6548,8 +6426,7 @@ class GenCxx {
 		}
 	}
 
-	fun printDynamicCall(callee: Expression, args: [Expression], expects: [Type]?): String {
-		// Bare function designators are directly callable (plain globals by
+	fun printDynamicCall(callee: Expression, args: [Expression], expects: [NiceType]?): String { // Bare function designators are directly callable (plain globals by
 		// name, lifted closures via their thin wrappers) — no `Any`
 		// conversion involved, so keep the normal typed call (status quo).
 		if isBareFunctionDesignator(callee) {
@@ -6591,7 +6468,7 @@ class GenCxx {
 			}
 			// F10.2: object literals into `Any` build real bags (same as
 			// every other `Any`-shaped binding site, see printObjectAs).
-			if let objArg = printObjectAs(project.typer.typeAny, a) {
+			if let objArg = printObjectAs(project.typeAny, a) {
 				boxes.push(objArg)
 			} else if isBoxableFat(a) {
 				boxes.push(boxFatPair(a))
@@ -6632,7 +6509,7 @@ class GenCxx {
 		return '(' + fok + ' ? ' + fres + ' : (Any_*)(size_t)(&HexaNone_))'
 	}
 
-	fun printCallArgumentsVirtual(me: String, args: [Expression], expects: [Type]? = null) {
+	fun printCallArgumentsVirtual(me: String, args: [Expression], expects: [NiceType]? = null) {
 		if args.length == 0 {
 			return '(' + me + ')'
 			if let exp = expects, let restElem = hexaRestElement(exp) {
@@ -6720,14 +6597,14 @@ class GenCxx {
 		return '(' + me + ', ' + [for a in args mintGuardUntyped(a, printExpression(a))].join(', ') + ') '
 	}
 
-	fun getFunctionReturnType(funcType: Type): Type? { switch funcType {
+	fun getFunctionReturnType(funcType: NiceType): NiceType? { switch funcType {
 			case Function(args, returns):
 				return returns
 			case _:
 				return null
 		} }
 
-	fun printFunctionReturnType(funcType: Type): String { switch funcType {
+	fun printFunctionReturnType(funcType: NiceType): String { switch funcType {
 			case Function(args, returns):
 				return stringifyType(returns)
 			case _:
@@ -6758,7 +6635,7 @@ class GenCxx {
 	/// returns, so `printAsyncReturnType` sees `Promise<T>` directly).
 	/// REDESIGN NOTE (#7, as-is for now): return type becomes whatever the
 	/// state-machine lowering needs — not a coroutine `Promise*`.
-	fun promiseOf(t: Type): Type {
+	fun promiseOf(t: NiceType): NiceType {
 		switch t {
 			case ClassInstance(c, g):
 				if c.name == 'Promise', g != null, g.length == 1 {
@@ -6769,23 +6646,23 @@ class GenCxx {
 
 		switch t {
 			case Nullable(inner):
-				return Type.ClassInstance(project.typer.typePromise, [Type.unwrapNullable(inner)])
+				return NiceType.ClassInstance(project.classPromise, [NiceType.unwrapNullable(inner)])
 			case UnknownNullable(handle):
 				if handle.value != null {
 					return Type.ClassInstance(project.typer.typePromise, [Type.unwrapNullable(handle.value)])
 				}
-				return Type.ClassInstance(project.typer.typePromise, [project.typer.typeAny])
+				return NiceType.ClassInstance(project.classPromise, [project.typeAny])
 			case null:
-				return Type.ClassInstance(project.typer.typePromise, [project.typer.typeAny])
+				return NiceType.ClassInstance(project.classPromise, [project.typeAny])
 			case _:
-				return Type.ClassInstance(project.typer.typePromise, [t])
+				return NiceType.ClassInstance(project.classPromise, [t])
 		}
 	}
-	fun printAsyncReturnType(funcType: Type): String { switch funcType {
+	fun printAsyncReturnType(funcType: NiceType): String { switch funcType {
 			case Function(args, returns):
 				return stringifyType(promiseOf(returns))
 			case _:
-				return stringifyType(promiseOf(project.typer.typeVoid))
+				return stringifyType(promiseOf(project.typeVoid))
 		} }
 
 	/// F9: one `extern "C++"` region after Types (structs complete for
@@ -6884,7 +6761,7 @@ class GenCxx {
 
 	/// Zero/null literal matching a C parameter type — for padded optional
 	/// arguments (`HitBox(text, x, y)` against `new (…, w: Float = 0, …)`)
-	fun padValue(to: Type): String { let name = stringifyType(to)
+	fun padValue(to: NiceType): String { let name = stringifyType(to)
 
 		if name == 'double' {
 			return '(double)0.0'
@@ -6929,7 +6806,7 @@ class GenCxx {
 		return 'uint64_t'
 	}
 
-	fun printToAnyConverter(string: String, fromType: Type): String {
+	fun printToAnyConverter(string: String, fromType: NiceType): String {
 		// D2: `null` in an `Any` slot is the sentinel OBJECT, never a null
 		// pointer. This matters beyond tidiness: `if let` guards lower to
 		// `Any_equals_(x, null)`, and a slot holding 0 would then read as
@@ -7142,7 +7019,7 @@ class GenCxx {
 		throw 'F10: shape cannot cross into Any (exotic C type "' + fromName + '" = (' + string + ')) — add an explicit `Any_box*` arm in `printToAnyConverter` or lower the site (uniform-Any invariant: payloads need rc headers for the sweep fields walk)'
 	}
 
-	fun printValueToNullableConverter(string: String, fromValue: Type, to: Type): String {
+	fun printValueToNullableConverter(string: String, fromValue: NiceType, to: NiceType): String {
 		return '%printValueToNullableConverter%'
 	}
 
@@ -7250,8 +7127,8 @@ class GenCxx {
 	}
 
 	/// NOTE this is a strict `as!` kind of conversion
-	fun printTypeConverter(string: String, fromValue: Type, to: Type): String {
 		if fromValue == to {
+	fun printTypeConverter(string: String, fromValue: NiceType, to: NiceType): String {
 			return string
 		}
 
@@ -7281,7 +7158,7 @@ class GenCxx {
 				let src = '_$ea' + t
 				let dst = '_$eb' + t
 				let idx = '_ei' + t
-				var elemT: Type = project.typer.typeAny
+				var elemT: NiceType = project.typeAny
 
 				switch fromValue {
 					case ClassInstance(_, fgenerics):
@@ -7294,7 +7171,7 @@ class GenCxx {
 				metaBlock.push('Array_$Any_* ' + dst + ' = Array_$Any_$new_((int32_t)0)')
 				let savedMb = metaBlock
 				metaBlock = []
-				let elemConv = printTypeConverter(src + '->data_[' + idx + ']', elemT, project.typer.typeAny)
+				let elemConv = printTypeConverter(src + '->data_[' + idx + ']', elemT, project.typeAny)
 				let innerLines = metaBlock
 				metaBlock = savedMb
 				var body = ''
@@ -7769,8 +7646,8 @@ class GenCxx {
 							// `var x: A = B` unsafe conversion
 							switch fromValue {
 								// Essentially just `null`, not `T?`!
-								case UnknownNullable(value): if value.value == null {
 										if to == project.typer.typeInt or to == project.typer.typeInt32 {
+								case UnknownNullable(value): if value == null {
 											return 'int32_t$null'
 										}
 										// TODO null float etc as struct for now
@@ -7872,7 +7749,7 @@ class GenCxx {
 	}
 
 	var thisArgument: String? = null
-	fun printFunctionArguments(args: [String], funcType: Type, variadic: VariadicKind = VariadicKind.NotVariadic) {
+	fun printFunctionArguments(args: [String], funcType: NiceType, variadic: VariadicKind = VariadicKind.NotVariadic) {
 		// New function scope: forget previous locals (params + locals below
 		// register into `localDecls` so `cShape` sees the DECLARED C types)
 		localDecls = [:]
@@ -7896,7 +7773,7 @@ class GenCxx {
 				}
 
 				// Hexa rest `...x: T` (no @nativeVariadic) is fixed `(count, ptr)`.
-				var hexaRestElement: Type? = null
+				var hexaRestElement: NiceType? = null
 				var fixedLen = args.length
 
 				if types.length > 0, args.length > 0 {
@@ -7918,7 +7795,7 @@ class GenCxx {
 					// Registered as `Any` so the `$envT` UnsafeBitCast bridges
 					// via `(size_t)` (void*→Env$N_* needs an explicit cast).
 					if a == 0, args.length > 0, args[0] == '$env' {
-						localDecls.set('$env', project.typer.typeAny)
+						localDecls.set('$env', project.typeAny)
 						results.push('void* $env_')
 						continue
 					}
@@ -7950,8 +7827,8 @@ class GenCxx {
 					// Hexa ABI: `(fixed..., int32_t $nrest_, Elem* $rest_)`.
 					// Stack-allocated plain C array at the call site, no `Array` object.
 					let elemC = stringifyType(elem)
-					localDecls.set('$nrest', project.typer.typeInt)
 					localDecls.set('$rest', Type.Rest(elem, false))
+					localDecls.set('$nrest', project.typeInt)
 					results.push('int32_t $nrest_')
 					results.push(elemC + '* $rest_')
 				}
@@ -8022,7 +7899,7 @@ class GenCxx {
 		return typeName
 	}
 
-	fun stringifyType(t: Type, prefixNull: Bool = false): String {
+	fun stringifyType(t: NiceType, prefixNull: Bool = false): String {
 		switch t {
 			case Generic(index, name):
 				return 'Any_*'
@@ -8072,14 +7949,14 @@ class GenCxx {
 
 				return name
 			case Unknown(handle):
-				return stringifyType(handle.value, prefixNull)
+				return stringifyType(handle, prefixNull)
 			case UnknownNullable(handle):
-				// if let value = handle.value {
-				// return 'Null$' + stringifyType(handle.value, prefixNull)
+				// if let value = handle {
+				// return 'Null$' + stringifyType(handle, prefixNull)
 				// }
 				// return 'Null$Unknown_*'
-				// return 'Null$' + stringifyType(handle.value, prefixNull)
-				return stringifyType(handle.value, prefixNull)
+				// return 'Null$' + stringifyType(handle, prefixNull)
+				return stringifyType(handle, prefixNull)
 			case ClassInstance(classType, generics):
 				if classType.kind == ClassKind.Interface {
 					return 'Any_*'
@@ -8294,7 +8171,7 @@ class GenCxx {
 
 				return enumType.name + '_*'
 			case EnumInstance(enumType):
-				return stringifyType(Type.Enum(enumType))
+				return stringifyType(NiceType.Enum(enumType))
 				// if let sub = enumType.fieldsTypeSimple {
 				// return stringifyType(sub)
 				// }
@@ -8396,36 +8273,40 @@ class GenCxx {
 			case Rest(element, _):
 				// Hexa rest lowers to `(count, ptr)` — the ptr alone is `Elem*`.
 				return stringifyType(element) + '*'
+			case SuperOf(kind):
+				return stringifyType(NiceType.ClassInstance(kind, null))
+			case EnumConstructor(kind, tag):
+				return stringifyType(NiceType.Enum(kind))
 			case Constant(value): return value
 			case null:
 				return 'Any_*'
 				return 'Any_*/*null*/' // TODO
 			case _:
 				console.log(t)
-				throw 'stringifyType ' + t
+				throw 'stringifyType ' + NiceType.stringify(t)
 		}
 	}
 
 	// TODO move to Expression static fun
-	fun getType(e: Expression): Type { switch e {
-			case Int(_): return project.typer.typeInt
+	fun getType(e: Expression): NiceType { switch e {
+			case Int(_): return project.typeInt
 			case MetaInt(_, kind):
 				switch kind {
-					case Int8: return project.typer.typeInt8
-					case Int16: return project.typer.typeInt16
-					case Int32: return project.typer.typeInt32
-					case Int64: return project.typer.typeInt64
+					case Int8: return project.typeInt8
+					case Int16: return project.typeInt16
+					case Int32: return project.typeInt32
+					case Int64: return project.typeInt64
 
-					case UInt8: return project.typer.typeUInt8
-					case UInt16: return project.typer.typeUInt16
-					case UInt32: return project.typer.typeUInt32
-					case UInt64: return project.typer.typeUInt64
+					case UInt8: return project.typeUInt8
+					case UInt16: return project.typeUInt16
+					case UInt32: return project.typeUInt32
+					case UInt64: return project.typeUInt64
 				}
 
-			case Float(_): return project.typer.typeFloat
-			case String(_): return project.typer.typeString
-			case True: return project.typer.typeBool
-			case False: return project.typer.typeBool
+			case Float(_): return project.typeFloat
+			case String(_): return project.typeString
+			case True: return project.typeBool
+			case False: return project.typeBool
 			case Ident(_, dataType): return dataType
 			case Parenthesis(expr): return getType(expr)
 			case Call(_, _, dataType): return dataType
@@ -8436,6 +8317,7 @@ class GenCxx {
 			case This(dataType): return dataType
 			case Null: return Type.UnknownNullable({ value: null })
 			case UnsafeBitCast(_, to): return to
+			case ImplicitCast(_, _, to): return to
 			case Index(_, _, result): return result
 			case New(_, _, result): return result
 			case Array(_, result): return result
@@ -8445,7 +8327,7 @@ class GenCxx {
 					// `!x`/`not x` is always `Bool` (the operand type would
 					// append a bogus outer `->_toBool()` on dynamic values)
 					if not postfix, op == Token.KNot or op == Token.Exclamation {
-						return project.typer.typeBool
+						return project.typeBool
 					}
 
 					return getType(e) // TODO `-N` should convert `UInt` to `Int` in typer
@@ -8455,19 +8337,19 @@ class GenCxx {
 				return result
 			case Enum(dataType, tagName, tag, args):
 				// TODO
-				return project.typer.typeAny
+				return project.typeAny
 			case EnumTag(expr):
 				// TODO
-				return project.typer.typeAny
+				return project.typeAny
 			case Function(_):
 				// TODO
-				return project.typer.typeAny
+				return project.typeAny
 			case Arrow(_):
 				// TODO
-				return project.typer.typeAny
+				return project.typeAny
 			case Object(_):
 				// TODO
-				return project.typer.typeAny
+				return project.typeAny
 				// `await e` — Promise<T> unwraps to T, plain values pass through
 			case Await(e): {
 					let inner = getType(e)
@@ -8487,13 +8369,13 @@ class GenCxx {
 				// `"str"[i]`
 			case StringIndex(_, _, result): return result
 				// `x is T`
-			case Is(_, _): return project.typer.typeBool
+			case Is(_, _): return project.typeBool
 				// `...value` — a runtime list cannot expand statically, neutral `Any`
-			case Spread(_): return project.typer.typeAny
-			case StringConcatenation(_, _): return project.typer.typeString
+			case Spread(_): return project.typeAny
+			case StringConcatenation(_, _): return project.typeString
 				// `a op= b` evaluates to the target's type
 			case Assignop(a, _, _): return getType(a)
-			case EnumParameter(_): return project.typer.typeAny
+			case EnumParameter(_): return project.typeAny
 				// Unbound `_` must never reach codegen — it is a compilation error
 			case Underscore:
 				throw 'getType: expression `_` reached codegen'
@@ -8501,7 +8383,7 @@ class GenCxx {
 				// console.log(e, 'getType unknown case', project.expressionPosition.get(e))
 				// TODO unknown kinds must not crash generation — report & continue
 				// throw 'getType ' + e
-				return project.typer.typeAny
+				return project.typeAny
 		} }
 
 	/// Returns type name without last `*` on the end
@@ -8515,7 +8397,7 @@ class GenCxx {
 	/// Dynamic (`Any`-shaped) values — `Any`, untyped, `Generic` stubs and
 	/// erased bare-generic classes all stringify to `Any_*` at the C level and
 	/// must route member access through the reflection stub (F10)
-	fun isDynamic(dataType: Type?): Bool {
+	fun isDynamic(dataType: NiceType?): Bool {
 		return stringifyType(dataType) == 'Any_*'
 	}
 
@@ -8523,7 +8405,7 @@ class GenCxx {
 	/// lower to TWO C vars from the type alone (no IR pairing node). `Any_*`
 	/// (erased/Generic) stays dynamic (existing `Any` paths); method values
 	/// stay thin (F6). Used by bindings, calls, fields, `==`, conversions.
-	fun isFatValueType(dataType: Type?): Bool { switch dataType {
+	fun isFatValueType(dataType: NiceType?): Bool { switch dataType {
 			case Function(_, _, _):
 				return true
 			case Nullable(inner):
@@ -8536,7 +8418,7 @@ class GenCxx {
 	/// nullables, erased generics): ARC retains/releases them through the
 	/// `Any_isCounted_` runtime guard, never blind. Mirrors the ARC-pass
 	/// `isAnyLike` predicate — both must agree.
-	fun isAnyLikeValue(dataType: Type?): Bool {
+	fun isAnyLikeValue(dataType: NiceType?): Bool {
 		if dataType == null {
 			return false
 		}
@@ -8551,7 +8433,7 @@ class GenCxx {
 			case UnknownNullable(inner):
 				return isAnyLikeValue(inner)
 			case Unknown(inner):
-				return isAnyLikeValue(inner.value)
+				return isAnyLikeValue(inner)
 			case _:
 				return false
 		}
@@ -8564,7 +8446,7 @@ class GenCxx {
 	/// payload words (`CString8/16`, `RuntimeAllocated`, `ClangWideChar`) and
 	/// minted inline structs keep the raw null pointer: no header, never
 	/// counted, so a sentinel there would be a lie.
-	fun isNullSentinelType(dataType: Type?): Bool {
+	fun isNullSentinelType(dataType: NiceType?): Bool {
 		if dataType == null {
 			return false
 		}
@@ -8579,7 +8461,7 @@ class GenCxx {
 			case UnknownNullable(inner):
 				return isNullSentinelType(inner)
 			case Unknown(inner):
-				return isNullSentinelType(inner.value)
+				return isNullSentinelType(inner)
 			case ClassInstance(c, _):
 				if c.name == null {
 					return false
@@ -8607,7 +8489,7 @@ class GenCxx {
 		}
 	}
 
-	fun isRcSlotType(dataType: Type?): Bool {
+	fun isRcSlotType(dataType: NiceType?): Bool {
 		if dataType == null {
 			return false
 		}
@@ -8631,9 +8513,9 @@ class GenCxx {
 			case Nullable(inner):
 				return this.isRcSlotType(inner)
 			case Unknown(handle):
-				return this.isRcSlotType(handle.value)
+				return this.isRcSlotType(handle)
 			case UnknownNullable(handle):
-				return this.isRcSlotType(handle.value)
+				return this.isRcSlotType(handle)
 			case ClassInstance(c, _):
 				return this.isRcClassPayload(c)
 			case Class(c):
@@ -8643,7 +8525,7 @@ class GenCxx {
 		}
 	}
 	/// Class-side gates of `isRcSlotType` (payload of `Class`/`ClassInstance`).
-	fun isRcClassPayload(c: ClassType): Bool {
+	fun isRcClassPayload(c: NiceClass): Bool {
 		if c.external {
 			return false // `declare`/host objects: word0 is a foreign vtable
 		}
@@ -8658,7 +8540,7 @@ class GenCxx {
 		}
 		return true
 	}
-	fun isUncountedShape(dataType: Type?): Bool {
+	fun isUncountedShape(dataType: NiceType?): Bool {
 		if dataType == null {
 			return true
 		}
@@ -8667,9 +8549,9 @@ class GenCxx {
 			case Nullable(inner):
 				return this.isUncountedShape(inner)
 			case Unknown(handle):
-				return this.isUncountedShape(handle.value)
+				return this.isUncountedShape(handle)
 			case UnknownNullable(handle):
-				return this.isUncountedShape(handle.value)
+				return this.isUncountedShape(handle)
 			case ClassInstance(c, _):
 				return not this.isRcClassPayload(c)
 			case Class(c):
@@ -8678,7 +8560,7 @@ class GenCxx {
 				return true
 		}
 	}
-	fun isForeignPointerType(dataType: Type?): Bool {
+	fun isForeignPointerType(dataType: NiceType?): Bool {
 		if dataType == null {
 			return true
 		}
@@ -8687,9 +8569,9 @@ class GenCxx {
 			case Nullable(inner):
 				return this.isForeignPointerType(inner)
 			case Unknown(handle):
-				return this.isForeignPointerType(handle.value)
+				return this.isForeignPointerType(handle)
 			case UnknownNullable(handle):
-				return this.isForeignPointerType(handle.value)
+				return this.isForeignPointerType(handle)
 			case _:
 		}
 
@@ -8698,7 +8580,7 @@ class GenCxx {
 		}
 		return not this.isRcSlotType(dataType)
 	}
-	fun canBoxFieldToAny(dataType: Type?): Bool {
+	fun canBoxFieldToAny(dataType: NiceType?): Bool {
 		if dataType == null {
 			return false
 		}
@@ -8739,7 +8621,7 @@ class GenCxx {
 		}
 		return off + (a - (off % a)) % a
 	}
-	fun memberShapeOf(dataType: Type?, path: String): [Int] {
+	fun memberShapeOf(dataType: NiceType?, path: String): [Int] {
 		let ptrS = project.memory == Memory.Modern64 ? 8 : 4
 
 		if dataType == null {
@@ -8833,7 +8715,6 @@ class GenCxx {
 			var rc = false
 			switch c.vars[i] {
 				case Var(_, _, t): rc = this.isRcSlotType(t) or this.isFatValueType(t)
-				case Const(_, _, t): rc = this.isRcSlotType(t) or this.isFatValueType(t)
 				case _:
 			}
 
@@ -8852,12 +8733,9 @@ class GenCxx {
 
 		for i in (lastRc + 1) {
 			var name = ''
-			var t: Type? = null
+			var t: NiceType? = null
 			switch c.vars[i] {
 				case Var(n, _, tt):
-					name = n
-					t = tt
-				case Const(n, _, tt):
 					name = n
 					t = tt
 				case _:
@@ -9056,9 +8934,9 @@ class GenCxx {
 	/// prints `Any_*` even when the use node claims a concrete type (the
 	/// lie) — boxing through the lie (`Any_boxInt_` of an `Any_*`, C2664)
 	/// is wrong; bridge through `Any` instead. Agrees with `binopShape`.
-	fun binopFromType(e: Expression): Type {
+	fun binopFromType(e: Expression): NiceType {
 		if binopShape(e) == 'Any_*' {
-			return project.typer.typeAny
+			return project.typeAny
 		}
 		return valueType(e)
 	}
@@ -9175,7 +9053,7 @@ class GenCxx {
 	/// the FIRST name match: a generic instance can appear several times in
 	/// `project.classes` (per-module duplicates — the genC log prints
 	/// `duplicate struct Array_$…`) and the first copy may carry no methods.
-	fun finalMethodName(exprType: Type, name: String, where: String = '', pos: String = ''): String? {
+	fun finalMethodName(exprType: NiceType, name: String, where: String = '', pos: String = ''): String? {
 		var isFinal = false
 		var attsState = 'null'
 		var typeKind = 'other'
@@ -9302,7 +9180,7 @@ class GenCxx {
 	/// `Any` payload is a REAL runtime shape test (was "non-null", so every
 	/// scalar probe read true). Predicates live in the emitted `Any_is*_`
 	/// helpers; null when the name isn't a builtin scalar.
-	fun scalarIsPredicate(className: String, recv: String): String? {
+	fun scalarIsPredicate(kind: NiceClass, recv: String): String? {
 		let any = '(Any_*)(' + recv + ')'
 
 		if className == 'String' {
@@ -9333,7 +9211,7 @@ class GenCxx {
 	/// word is data; templates/externals with no instance vtable; interfaces
 	/// whose literals never set `_->`). Exact-type only — subclass instances
 	/// read false (documented narrow spot, same convention as RegExp).
-	fun anyIsTagCheck(receiver: Expression, target: Type): String? {
+	fun anyIsTagCheck(receiver: Expression, target: NiceType): String? {
 		if cShape(receiver) != 'Any_*' {
 			return null
 		}
@@ -9412,7 +9290,7 @@ class GenCxx {
 	/// callees report `Void` (their true C shape) so value contexts bridge
 	/// via the comma-sequence instead of emitting `void` where `T` is needed.
 	/// `await voidFn()` is the same shape (async lowering is pass-through).
-	fun valueType(e: Expression): Type {
+	fun valueType(e: Expression): NiceType {
 		switch e {
 			case Ident(name):
 				if let t = localDecls.get(name) {
@@ -9426,11 +9304,11 @@ class GenCxx {
 				return valueType(inner)
 			case Call(callee, _, _, _):
 				if isVoidCallee(callee) {
-					return project.typer.typeVoid
+					return project.typeVoid
 				}
 			case Await(inner):
 				if isVoidValue(inner) {
-					return project.typer.typeVoid
+					return project.typeVoid
 				}
 			case _:
 		}
@@ -9564,7 +9442,7 @@ class GenCxx {
 	/// Pointer targets bridge through `size_t`: unrelated class pointers
 	/// (e.g. `Any_*` → `FsSync_*`, `Map<K,A>` → `Map<K,B>`) have no C++
 	/// conversion, but the round-trip is always well-formed (same address)
-	fun forcedCast(to: Type, converted: String): String {
+	fun forcedCast(to: NiceType, converted: String): String {
 		let toName = stringifyType(to)
 
 		if toName.endsWith('*') {
@@ -9576,7 +9454,7 @@ class GenCxx {
 
 	/// True for inline-struct shapes (headerless C structs: no vtable, no
 	/// `rc_` — ARC guards must never touch them).
-	fun isInlineStruct(t: Type?): Bool {
+	fun isInlineStruct(t: NiceType?): Bool {
 		if t == null {
 			return false
 		}
@@ -9592,7 +9470,7 @@ class GenCxx {
 	/// True when a declared container-element type needs an ARC header
 	/// (counted class/interface, or `Any` which takes bags). Inline structs
 	/// need none (same headerless family the literal already builds).
-	fun declaredNeedsHeader(t: Type?): Bool {
+	fun declaredNeedsHeader(t: NiceType?): Bool {
 		if t == null {
 			return false
 		}
@@ -9630,7 +9508,7 @@ class GenCxx {
 	/// literals construct (headered via `printObjectAs`), fat values into
 	/// `Any` box as pairs, everything else prints raw (existing behavior
 	/// for already-correct shapes).
-	fun printContainerElement(declaredT: Type, v: Expression): String {
+	fun printContainerElement(declaredT: NiceType, v: Expression): String {
 		switch v {
 			case Null(_):
 				// `isRcSlotType`, not the shape: a bare pointer typedef
@@ -9658,7 +9536,7 @@ class GenCxx {
 	/// exactly, except element construction keys off the declared types.
 	/// Callers flush `metaBlock` before the owning assignment (same protocol
 	/// as struct/bag construction — per-element builds hoist there).
-	fun printMapAs(keyT: Type, valT: Type, keys: [Expression], values: [Expression], toType: Type): String {
+	fun printMapAs(keyT: NiceType, valT: NiceType, keys: [Expression], values: [Expression], toType: NiceType): String {
 		let typeName = omitPointer(stringifyType(toType))
 
 		if keys.length == 0 {
@@ -9691,7 +9569,7 @@ class GenCxx {
 
 	/// Rebuild an array literal with the DECLARED element type (same contract
 	/// as `printMapAs`). Mirrors the `Array` expression printer.
-	fun printArrayAs(elemT: Type, vals: [Expression], toType: Type): String {
+	fun printArrayAs(elemT: NiceType, vals: [Expression], toType: NiceType): String {
 		let typeName = omitPointer(stringifyType(toType))
 
 		if vals.length == 0 {
@@ -9724,7 +9602,7 @@ class GenCxx {
 	/// node in a pre-generator pass and lower there; until expressions carry
 	/// struct types, the binding sites below are the only place with both
 	/// the shape (target type) and the values (literal).
-	fun printObjectAs(toType: Type, e: Expression): String? {
+	fun printObjectAs(toType: NiceType, e: Expression): String? {
 		// Nullable interface/struct targets construct the same way (the C
 		// struct has no null wrapper — null is a null pointer).
 		var t = toType
@@ -9863,16 +9741,13 @@ class GenCxx {
 	/// reads go through `hidden->dyn_*`.
 	fun printClassObject(className: String, onames: [String], oels: [Expression]): String {
 		var names: [String] = []
-		var ftypes: [Type] = []
+		var ftypes: [NiceType] = []
 
 		for c in project.classes {
 			if c.name == className {
 				for v in c.vars {
 					switch v {
 						case Var(n, _, t):
-							names.push(n)
-							ftypes.push(t)
-						case Const(n, _, t):
 							names.push(n)
 							ftypes.push(t)
 						case _:
@@ -9946,7 +9821,7 @@ class GenCxx {
 		}
 	}
 
-	fun mintGuardText(e: Expression, wantType: Type, text: String): String {
+	fun mintGuardText(e: Expression, wantType: NiceType, text: String): String {
 		if noMetaHoist {
 			return text
 		}
@@ -9973,13 +9848,139 @@ class GenCxx {
 		return tmp
 	}
 
-	fun dotReceiver(e: Expression): String {
-		let printed = printExpression(e)
+	fun isEmptyContainerLiteral(e0: Expression): Bool {
+		var e = e0
+		var wrapped = true
 
-		if isAsyncCall(e) {
-			return printed
+		while wrapped {
+			wrapped = false
+
+			switch e {
+				case UnsafeBitCast(inner, _): {
+						e = inner
+						wrapped = true
+					}
+				case RemoveNullability(inner, _): {
+						e = inner
+						wrapped = true
+					}
+				case Parenthesis(inner): {
+						e = inner
+						wrapped = true
+					}
+				case _:
+			}
 		}
-		return mintGuardText(e, valueType(e), printed)
+
+		switch e {
+			case Array(el, _):
+				return el.length == 0
+			case Map(keys, _, _, _, _):
+				return keys.length == 0
+			case _:
+				return false
+		}
+	}
+
+	fun storeBirthGuard(v: Expression, text: String): String {
+		// `noMetaHoist` prints straight into `out` (a class ctor's field
+		// defaults), so a hoisted temp would be used undeclared (C2065).
+		if noMetaHoist or not isEmptyContainerLiteral(v) {
+			return text
+		}
+		let tid = tempId++
+		let tmp = '_$sbg' + tid
+		metaBlock.push('Any_* ' + tmp + ' = (Any_*)(' + text + ')')
+		metaBlock.push('HexaDeferCountedDecPtr_ ' + tmp + 'g((void**)&(' + tmp + '))')
+		return tmp
+	}
+
+	fun readSlotGuard(v: Expression, slotT: NiceType, text: String): String {
+		// `noMetaHoist` prints straight into `out` (a class ctor's field
+		// defaults) — a hoisted temp would be used undeclared (C2065).
+		if noMetaHoist or not isRcSlotType(slotT) {
+			return text
+		}
+
+		if not this.isOwnedReadShape(v) {
+			return text
+		}
+		let ct = stringifyType(slotT)
+
+		if not ct.endsWith('*') {
+			return text
+		}
+
+		if ct != 'Any_*' {
+			let vt = valueType(v)
+
+			if vt == null or stringifyType(vt) != ct {
+				return text
+			}
+		}
+		let tid = tempId++
+		let tmp = '_$rg' + tid
+		metaBlock.push(ct + ' ' + tmp + ' = ' + text)
+		metaBlock.push('HexaDeferCountedDecPtr_ ' + tmp + 'g((void**)&(' + tmp + '))')
+		return tmp
+	}
+
+	fun isOwnedReadShape(e: Expression): Bool {
+		if e == null {
+			return false
+		}
+
+		switch e {
+			case Parenthesis(inner): return this.isOwnedReadShape(inner)
+			case RemoveNullability(inner, _): return this.isOwnedReadShape(inner)
+			case UnsafeBitCast(inner, _): return this.isOwnedReadShape(inner)
+			case Dot(base, _, _): return isDynamic(valueType(base))
+			case Index(_, _, _): return isOwnedIndexRead(e)
+			case _: return false
+		}
+	}
+
+	fun exprPublishesShare(e: Expression): Bool {
+		if e == null {
+			return false
+		}
+
+		switch e {
+			case If(_, a, b): {
+					if b == null {
+						return false
+					}
+					return this.exprPublishesShare(a) and this.exprPublishesShare(b as!Expression)
+				}
+			case Parenthesis(inner):
+				return this.exprPublishesShare(inner)
+			case Null(_):
+				return false
+			case _:
+				return this.exprMints(e)
+		}
+	}
+
+	fun convGuarded(text: String, from: NiceType, to: NiceType, v: Expression): String {
+		convSrcTemp = ''
+		let out = printTypeConverter(text, from, to)
+		let src = convSrcTemp
+		convSrcTemp = ''
+
+		if src == '' or noMetaHoist or not this.exprPublishesShare(v) {
+			return out
+		}
+		metaBlock.push('HexaDeferCountedDecPtr_ ' + src + 'g((void**)&(' + src + '))')
+		return out
+	}
+
+	fun anyDynGetMember(recv: String, name: String, e: Expression): String {
+		let read = anyDynGetStr(recv, name)
+		let mt = getType(e)
+
+		if mt == null {
+			return read
+		}
 	}
 
 	fun indexReceiver(e: Expression): String {
@@ -10011,12 +10012,12 @@ class GenCxx {
 					return false
 				}
 
-				switch Type.unwrapNullable(bt) {
+				switch NiceType.unwrapNullable(bt) {
 					case ClassInstance(c, _):
 						if c.name != 'Array' and c.name != 'Map' {
 							return false
 						}
-						return c.fields.get('get') == ClassTypeField.Method
+						return c.fields.get('get') == NiceMemberKind.Method
 					case _:
 						return false
 				}
@@ -10137,7 +10138,7 @@ class GenCxx {
 	/// `Struct_N_*`) with the `null` sentinel; omitted by-value fields
 	/// (int/float/Bool/`@byValue`) and native pointers keep their zero form,
 	/// and present fields overwrite the fill with the literal's own value.
-	fun pushOmittedFieldFill(tmp: String, names: [String], ftypes: [Type], onames: [String]) {
+	fun pushOmittedFieldFill(tmp: String, names: [String], ftypes: [NiceType], onames: [String]) {
 		for i in names.length {
 			var present = false
 
@@ -10168,16 +10169,13 @@ class GenCxx {
 	/// the same `sizeOf<T>()`-in-Nice probe.
 	fun printInterfaceObject(className: String, onames: [String], oels: [Expression]): String {
 		var names: [String] = []
-		var ftypes: [Type] = []
+		var ftypes: [NiceType] = []
 
 		for c in project.classes {
 			if c.name == className {
 				for v in c.vars {
 					switch v {
 						case Var(n, _, t):
-							names.push(n)
-							ftypes.push(t)
-						case Const(n, _, t):
 							names.push(n)
 							ftypes.push(t)
 						case _:
@@ -10253,7 +10251,7 @@ class GenCxx {
 	/// owned by the receiving object; without a `destroy_` that releases fields
 	/// (most interfaces emit `nullptr /*INHERIT-DESTROY*/`) it leaks instead of
 	/// corrupting — same trade-off as the `Assign(Dot)` arm in `arc.hexa`.
-	fun retainLiteralField(slot: String, ftype: Type?): String {
+	fun retainLiteralField(slot: String, ftype: NiceType?): String {
 		if not this.isRcSlotType(ftype) {
 			return ''
 		}
@@ -10262,7 +10260,7 @@ class GenCxx {
 
 	/// One struct field value, converted to its declared type (recursing into
 	/// nested struct literals, which printTypeConverter cannot see as strings).
-	fun printStructFieldValue(ftype: Type, val: Expression): String {
+	fun printStructFieldValue(ftype: NiceType, val: Expression): String {
 		// D2: an explicit `null` in a literal (`{ tooltip: null, drag: null }`)
 		// must be the sentinel OBJECT for managed/`Any` targets — otherwise
 		// every `!= null` / `if let` guard on that field is TRUE (a raw zero is
@@ -10309,7 +10307,7 @@ class GenCxx {
 		return printTypeConverter(printExpression(val), valueType(val), ftype)
 	}
 
-	fun printInitializerStored(ofType: Type, v: Expression): String {
+	fun printInitializerStored(ofType: NiceType, v: Expression): String {
 		let savedStaticInit = inStaticInit
 		inStaticInit = true
 		let result = printInitializer(ofType, v)
@@ -10317,7 +10315,7 @@ class GenCxx {
 		return result
 	}
 
-	fun printInitializer(ofType: Type, v: Expression) { // D2: `= null` on a managed shape must be the sentinel OBJECT. The
+	fun printInitializer(ofType: NiceType, v: Expression) { // D2: `= null` on a managed shape must be the sentinel OBJECT. The
 		// converter's `/*T? = null*\/` arm needs a *known* nullable type, but
 		// this path also serves generic-erased slots (`Map.nullValue = null`,
 		// `var x = null` at file scope, untyped field defaults) where the
@@ -10501,7 +10499,7 @@ class GenCxx {
 				var actualType = dataType
 
 				switch actualType {
-					case UnknownNullable(handle): if let of = handle.value {
+					case UnknownNullable(handle): if let of = handle {
 							actualType = of
 						}
 					case Nullable(of): actualType = of
@@ -11640,13 +11638,13 @@ class GenCxx {
 					return 'Any_indexGet_((Any_*)(' + printExpression(expr) + '), ' + printToAnyConverter(printExpression(index), idxT) + ')'
 				}
 
-				switch Type.unwrapNullable(exprType) {
+				switch NiceType.unwrapNullable(exprType) {
 					case ClassInstance(classType, generic):
 						// Containers with a `get` method (Array, Map) read
 						// through it — raw `expr[i]` is only for pointer
 						// shaped storage (`ArrayPointer` and friends)
-						if classType.fields.get('get') == ClassTypeField.Method {
-							var keyType = project.typer.typeInt
+						if classType.fields.get('get') == NiceMemberKind.Method {
+							var keyType = project.typeInt
 
 							if classType.name != 'Array' {
 								if let g = generic, g.length > 0 {
@@ -11657,17 +11655,17 @@ class GenCxx {
 							return printExpression(Expression.Call(
 									Expression.Dot(expr, 'get', null /*TODO*/),
 									[Expression.UnsafeBitCast(index, keyType)],
-									project.typer.typeAny, // TODO this is a reflection access
+									project.typeAny, // TODO this is a reflection access
 									CallKind.VirtualMethod,
 									[]
 								))
 						}
 
-						return printExpression(expr) + '[' + printTypeConverter(printExpression(index), getType(index), project.typer.typeInt) + ']'
+						return printExpression(expr) + '[' + printTypeConverter(printExpression(index), getType(index), project.typeInt) + ']'
 					case _:
 				}
 
-				return printExpression(expr) + '[' + printTypeConverter(printExpression(index), getType(index), project.typer.typeInt) + ']'
+				return printExpression(expr) + '[' + printTypeConverter(printExpression(index), getType(index), project.typeInt) + ']'
 
 			case If(econd, eif, eelse):
 				var r = ''
@@ -11697,7 +11695,7 @@ class GenCxx {
 						} else {
 							switch eif {
 								case Null(_): ba = '(Any_*)((size_t)(&HexaNone_))'
-								case _: ba = printTypeConverter(printExpression(eif), valueType(eif), project.typer.typeAny)
+								case _: ba = printTypeConverter(printExpression(eif), valueType(eif), project.typeAny)
 							}
 						}
 						var bb = ''
@@ -11707,7 +11705,7 @@ class GenCxx {
 						} else {
 							switch eelse {
 								case Null(_): bb = '(Any_*)((size_t)(&HexaNone_))'
-								case _: bb = printTypeConverter(printExpression(eelse), valueType(eelse), project.typer.typeAny)
+								case _: bb = printTypeConverter(printExpression(eelse), valueType(eelse), project.typeAny)
 							}
 						}
 						metaBlock.push('if (' + printExpression(econd) + ') ' + tmp + ' = ' + ba + '; else ' + tmp + ' = ' + bb)
@@ -11855,11 +11853,11 @@ class GenCxx {
 						// which is C2446 on cross-type operands (`Tab_*` vs
 						// `Any_*`). `instanceof` stays an F10 stub.
 						if s == '===' {
-							return printExpression(Expression.Binop(args[0], Token.Equal, args[1], project.typer.typeBool))
+							return printExpression(Expression.Binop(args[0], Token.Equal, args[1], project.typeBool))
 						}
 
 						if s == '!==' {
-							return printExpression(Expression.Binop(args[0], Token.Unequal, args[1], project.typer.typeBool))
+							return printExpression(Expression.Binop(args[0], Token.Unequal, args[1], project.typeBool))
 						}
 
 						var infix = s
@@ -11950,6 +11948,9 @@ class GenCxx {
 						return '((' + printExpression(args[1]) + ')' + s + ')'
 				}
 
+			case ImplicitCast(inner, kind, to):
+				return this.convGuarded(printExpression(inner), valueType(inner), to, inner)
+
 			case UnsafeBitCast(e, to):
 				// switch e {
 				// case Null: return '(/*UnsafeBitCast*/(Unknown_ *)0)'
@@ -11985,7 +11986,7 @@ class GenCxx {
 				// to the settled `.value` read below (no suspension).
 				if insideAsyncFunction, not insideCatch {
 					var awaitedAsync = getType(e)
-					var promiseT: Type? = null
+					var promiseT: NiceType? = null
 					switch awaitedAsync {
 						case ClassInstance(classType, generic):
 							if classType.name == 'Promise', generic != null, generic.length == 1 {
@@ -12094,7 +12095,7 @@ class GenCxx {
 				// `"str"[i]` — `String?` per element: the ADDRESS of the
 				// character slot stands in for the one-char string (F7)
 			case StringIndex(expr, index, _):
-				return '(&' + printExpression(expr) + '[' + printTypeConverter(printExpression(index), getType(index), project.typer.typeInt) + '])'
+				return '(&' + printExpression(expr) + '[' + printTypeConverter(printExpression(index), getType(index), project.typeInt) + '])'
 
 				// `x is T` — vtable-tag check for `Any` receivers (F10.1 first
 				// consumer: exact-type, null-safe); everything else keeps the
