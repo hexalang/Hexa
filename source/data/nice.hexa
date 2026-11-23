@@ -36,19 +36,18 @@ enum Statement {
 	// TODO Expression(expr Expression)
 
 	Block(el [Statement])
-	Call(e Expression, args [Expression], expects [Type], kind CallKind)
+	Call(e Expression, args [Expression], expects [NiceType], kind CallKind)
 	// TODO why need same `Call` here when we have same expression?
-	Var(name String, expr Expression, dataType Type /*NiceType, readonly Bool*/)
+	Var(name String, expr Expression, dataType NiceType, isConst Bool)
 	// TODO ^ expr is nullable
 	// CapturedVar
-	Const(name String, expr Expression, dataType Type)
-	Function(name String, expr Statement, args [String], defaults [Expression], funcType Type, variadic VariadicKind, isAsync Bool)
+	Function(name String, expr Statement, args [String], defaults [Expression], funcType NiceType, variadic VariadicKind, isAsync Bool)
 	// TODO ^ funcType to plain class, so no need to pattern match it
 	Return(e Expression) // TODO Null?
 	If(econd Expression, eif Statement, eelse Statement) // TODO Null?
-	Try(expr Expression, t [Type], v [String], catches [Statement], temp String)
+	Try(expr Expression, t [NiceType], v [String], catches [Statement], temp String)
 	Throw(value Expression)
-	Assign(name Expression, value Expression, to Type)
+	Assign(name Expression, value Expression, to NiceType)
 	// TODO ^ more precise assign, like `Assign[Class/Enum][Global/Static]Var`
 	// ^ same for reading values
 	Assignop(name Expression, op Token, value Expression)
@@ -79,9 +78,16 @@ enum Statement {
 	// TODO it is better to unref early, not a func return
 	// TODO NotNeededRef(name String)
 
-	RefInc(name [Expression])
+	RefInc(slot NiceSlot)
 	// TODO capture `let` with `[=]`
-	DeferRefDec(name [Expression])
+	DeferRefDec(slot NiceSlot)
+}
+
+enum NiceSlot {
+	Local(name String, dataType NiceType)
+	Static(parent NiceClass, name String, dataType NiceType)
+	EnumStatic(parent NiceSimpleEnum, name String, dataType NiceType)
+	ComplexEnumStatic(parent NiceComplexEnum, name String, dataType NiceType)
 }
 
 /// Returns a value
@@ -92,7 +98,7 @@ enum Expression {
 	String(s String)
 	// TODO : Int32
 	Int(v Int)
-	MetaInt(v BigInt, kind Meta, dataType Type)
+	MetaInt(v BigInt, kind Meta, dataType NiceType)
 	// TODO UInt32, BigInt
 	// TODO : Float
 	Float(v Float)
@@ -102,28 +108,28 @@ enum Expression {
 	// static let exprTrue = Expression.True
 	False
 	// TODO `underscore Bool` for idents?
-	Ident(name String, dataType Type)
+	Ident(name String, dataType NiceType)
 	// TODO ^ `(name and originalName)`
 	// TODO ^ instead of `globalAccessor` just add `kind Global/Local`
 	// TODO ^ `LocalVar`
 	// Reference(name NiceName, type Type)
 	// NativeIdent(s String) // Just textual as is, sorta hack
-	Null(nullOf Type)
+	Null(nullOf NiceType)
 	// TODO UnwrapNullable
-	This(me Type)
-	Dot(expr Expression, name String, result Type) // TODO Field index instead of name string
+	This(me NiceType)
+	Dot(expr Expression, name String, result NiceType) // TODO Field index instead of name string
 	// Dot(expr Expression, name String, result Type, renamed Bool `= false`) // TODO default enum values
 	// TODO ^ resolved references, not `expr Expression, name String`
 	// ^ but instead something precise like `ClassStaticField`, `LocalVar`, `CapturedVar`
 	// Field(expr Expression, field Int)
 	// DynamicField(expr Expression, name String, result Type)
-	Call(e Expression, args [Expression], result Type, kind CallKind, expects [Type])
+	Call(e Expression, args [Expression], result NiceType, kind CallKind, expects [NiceType])
 	// CallMethod(e, name, rags)
 	// ^ todo expects
-	New(e Expression, args [Expression], result Type)
-	Binop(a Expression, op Token, b Expression, result Type)
-	Function(name String, expr Statement, args [String], defaults [Expression], funcType Type, isAsync Bool)
-	Arrow(expr Expression, args [String], defaults [Expression], types [NodeType], returns NodeType, funcType Type, isAsync Bool)
+	New(e Expression, args [Expression], result NiceType)
+	Binop(a Expression, op Token, b Expression, result NiceType)
+	Function(name String, expr Statement, args [String], defaults [Expression], funcType NiceType, isAsync Bool)
+	Arrow(expr Expression, args [String], defaults [Expression], types [NodeType], returns NodeType, funcType NiceType, isAsync Bool)
 	// TODO ^ why this even needed? Just use Function
 	Parenthesis(inner Expression)
 	Object(names [String], el [Expression], types [NodeType])
@@ -133,19 +139,19 @@ enum Expression {
 	Await(e Expression)
 	Elvis(nullable Node, otherwise Node)
 	If(econd Expression, eif Expression, eelse Expression) // TODO Null?
-	If(econd Expression, eif Expression, eelse Expression, result Type)
-	Index(expr Expression, index Expression, result Type)
+	If(econd Expression, eif Expression, eelse Expression, result NiceType)
+	Index(expr Expression, index Expression, result NiceType)
 
 	// TODO rename to `UnsafeCast`
-	UnsafeBitCast(expr Expression, to Type)
-	Is(expr Expression, of Type)
+	UnsafeBitCast(expr Expression, to NiceType)
+	Is(expr Expression, of NiceType)
 
 	/// `nullable!`
-	RemoveNullability(expr Expression, result Type)
+	RemoveNullability(expr Expression, result NiceType)
 
 	/// `name op= value`
 	Assignop(name Expression, op Token, value Expression)
-	NativeOperator(kind NativeOperatorKind, args [Expression], name String, params [Type], result Type)
+	NativeOperator(kind NativeOperatorKind, args [Expression], name String, params [NiceType], result NiceType)
 	// TODO params [Type]?
 
 	/// `switch expr.tag` extracts tag for `case tag` patterns
@@ -167,7 +173,19 @@ enum Expression {
 	StringConcatenation(leftString Expression, rightString Expression)
 
 	/// `"string"[index]` produces `String?`
-	StringIndex(expr Expression, index Expression, result Type)
+	StringIndex(expr Expression, index Expression, result NiceType)
+
+	ImplicitCast(inner Expression, kind ImplicitCastKind, to NiceType)
+}
+
+enum ImplicitCastKind : Int {
+	ToAny = 10
+	FromAny = 11
+	ClassUpcast = 12
+	ToNullable = 13
+	Numeric = 14
+	ElementErase = 15
+	Other = 16
 }
 
 enum NativeOperatorKind : Int {
@@ -241,6 +259,34 @@ class NiceProject {
 	let enumsSimple [NiceSimpleEnum] = []
 	let enumsComplex [NiceComplexEnum] = []
 	let globalLink [Statement : NiceLink] = [:]
+
+	var typeAny NiceType
+	var typeVoid NiceType
+	var typeBool NiceType
+	var typeInt NiceType
+	var typeInt8 NiceType
+	var typeInt16 NiceType
+	var typeInt32 NiceType
+	var typeInt64 NiceType
+	var typeUInt8 NiceType
+	var typeUInt16 NiceType
+	var typeUInt32 NiceType
+	var typeUInt64 NiceType
+	var typeFloat NiceType
+	var typeFloat32 NiceType
+	var typeNumber NiceType
+	var typeString NiceType
+	var typeRegExp NiceType
+	var typeClangWideChar NiceType
+	var typePromise NiceType
+	var typeNullFloat NiceType
+	var typeNullNumber NiceType
+	var typeNullFloat32 NiceType
+	var typeNullUInt64 NiceType
+	var classAny NiceClass
+	var classString NiceClass
+	var classPromise NiceClass
+
 	let globalVars [Statement] = []
 	let globalFuncs [Statement] = [] // TODO rename to `globalFunctions`
 	// Auto-require consts: var name → module name (`declare let fs` +
@@ -250,8 +296,7 @@ class NiceProject {
 	let globalRequires [String : String] = [:]
 	let init [Statement] = []
 	var package Package
-	var typer Typer
-	let expressionType [Expression : Type] = [:]
+	let expressionType [Expression : NiceType] = [:]
 	let expressionPosition [Expression : NodeData] = [:]
 	let statementPosition [Statement : NodeData] = [:]
 	let native [Expression : Bool] = [:]
@@ -268,7 +313,7 @@ class NiceProject {
 	/// expects from). Filled at normalize time from typer types keyed by the
 	/// renamed Nice name; read by genC `callExpects` Ident fallback so
 	/// `Any_$toString_(String)` etc. convert (D8-style, small).
-	var declareTypes [String : Type] = [:]
+	var declareTypes [String : NiceType] = [:]
 	// Escape census (report-only, no promotion yet): function key
 	// (global name or `Class_$method`) -> per-arg escaping flags.
 	// Filled by ReflectLowerer after lowering; backends ignore it for now.
@@ -313,11 +358,11 @@ class NiceClass {
 	var usedByValueDepth Int = 0
 
 	/// Class itself is a generic instance of a template class
-	var implementationForGenericParams [Type] // TODO `[NiceClass]`
+	var implementationForGenericParams [NiceType] // TODO `[NiceClass]`
 
 	/// Class itself is a generic template
 	var template Bool = false
-	var classType Type
+	var classType NiceType
 
 	var implement String
 	var implementParams [String]
@@ -362,7 +407,7 @@ class NiceComplexEnum {
 	var external Bool
 	var names [String]
 	var constructors [[String]]
-	var constructorsTypes [[Type]]
+	var constructorsTypes [[NiceType]]
 	var types [[NodeType]]
 	var staticMethods [Statement] = []
 	var staticVars [Statement] = []
@@ -370,14 +415,540 @@ class NiceComplexEnum {
 }
 
 // TODO add this to every enum where type:Type as niceType: NiceType and slowly replace usage to nice types
-
 /*
 enum NiceType {
 	// TODO `@singletonTag`
-	Int
-	Int64
-	Float
+enum NiceBuiltin : Int {
+	None
+	Any
+	Void
 	Bool
-	Class(theClass NiceClass)
+	Bool32
+	Bool8
+	CBool
+	Int
+	Int8
+	Int16
+	Int32
+	Int64
+	UInt8
+	UInt16
+	UInt32
+	UInt64
+	Float
+	Float32
+	Number
+	BigInt
+	SizeOfPointer
+	SignedSizeOfPointer
+	String
+	Array
+	Map
+	Set
+	Promise
+	RegExp
+	ByValue
+	ArrayByValue
+	ArrayPointer
+	ConstArrayPointer
+	RuntimeAllocated
+	CString8
+	CString16
+	StackAsciiString
+	HeapAsciiString
+	Embed
+	ClangWideChar
+	ClangChar
 }
-*/
+
+enum NiceMemberKind : Int {
+	Method
+	Variable
+}
+
+class NiceEnumType {
+	var name String
+	var simple NiceType? = null
+	var cName String? = null
+	var tagNames [String] = []
+
+	new (name: String) {
+		this.name = name
+	}
+}
+
+class NiceFunctionArgument {
+	var name String? = null
+	var optional Bool = false
+	var dataType NiceType
+
+	new (withType: NiceType) {
+		this.dataType = withType
+	}
+}
+
+enum NiceType {
+	Constant(value: String)
+	Generic(index: Int, name: String)
+	Unknown(inner: NiceType?)
+	UnknownNullable(inner: NiceType?)
+	Nullable(inner: NiceType)
+	Class(kind: NiceClass) // TODO nonsense?
+	ClassInstance(kind: NiceClass, generics: [NiceType])
+	SuperOf(kind: NiceClass)// TODO nonsense?
+	Enum(kind: NiceEnumType)
+	EnumInstance(kind: NiceEnumType, tag: Int)
+	EnumConstructor(kind: NiceEnumType, tag: Int)
+	Function(args: [NiceFunctionArgument], returns: NiceType, variadic: Bool)
+	Rest(element: NiceType, native: Bool)
+	Struct(names: [String], types: [NiceType])
+
+	static fun stringify(t: NiceType?): String {
+		if t == null {
+			return 'null'
+		}
+
+		switch t {
+			case Constant(value):
+				return value
+			case Generic(index, name):
+				return '<' + name + ' at ' + index + '>'
+			case Unknown(inner):
+				if let inner = inner {
+					return NiceType.stringify(inner)
+				}
+				return 'Unknown'
+			case UnknownNullable(inner):
+				if let inner = inner {
+					return NiceType.stringify(inner) + '?'
+				}
+				return 'Unknown?'
+			case Nullable(inner):
+				return NiceType.stringify(inner) + '?'
+			case Class(kind):
+				return kind == null ? 'class?' : kind.name
+			case ClassInstance(kind, generics):
+				if kind == null {
+					return 'Any'
+				}
+
+				if generics != null and generics.length > 0 {
+					return kind.name + '<' + [for g in generics NiceType.stringify(g)].join(', ') + '>'
+				}
+				return kind.name
+			case SuperOf(kind):
+				return 'super ' + (kind == null ? '?' : kind.name)
+			case Enum(kind):
+				return kind == null ? 'enum?' : kind.name
+			case EnumInstance(kind, tag):
+				if kind == null {
+					return 'enum?.' + tag
+				}
+
+				if tag >= 0 and tag < kind.tagNames.length {
+					return kind.name + '.' + kind.tagNames[tag]
+				}
+				return kind.name + '.' + tag
+			case EnumConstructor(kind, tag):
+				return NiceType.stringify(NiceType.EnumInstance(kind, tag))
+			case Function(args, returns, variadic):
+				var parts [String] = []
+
+				if args != null {
+					for arg in args {
+						parts.push(NiceType.stringify(arg.dataType))
+					}
+				}
+
+				return '(' + parts.join(', ') + (variadic ? ', ...' : '') + ') => ' + NiceType.stringify(returns)
+			case Rest(element, native):
+				return '...' + NiceType.stringify(element) + (native ? ' native' : '')
+			case Struct(names, types):
+				var parts [String] = []
+
+				if names != null {
+					for i in names.length {
+						let nt = (types != null and i < types.length) ? NiceType.stringify(types[i]) : '?'
+						parts.push(names[i] + ' ' + nt)
+					}
+				}
+
+				return '\{ ' + parts.join(', ') + ' \}'
+		}
+
+		return 'NiceType?'
+	}
+
+	static fun unwrapNullable(t: NiceType?): NiceType? {
+		if t == null {
+			return null
+		}
+
+		switch t {
+			case Nullable(inner):
+				return NiceType.unwrapNullable(inner)
+			case UnknownNullable(inner):
+				if inner == null {
+					return null
+				}
+				return NiceType.unwrapNullable(inner)
+			case Unknown(inner):
+				if inner == null {
+					return t
+				}
+				return NiceType.unwrapNullable(inner)
+			case _:
+				return t
+		}
+	}
+
+	static fun printsAsAny(t: NiceType?): Bool {
+		if t == null {
+			return false
+		}
+
+		switch t {
+			case ClassInstance(kind, _):
+				if kind == null {
+					return true
+				}
+
+				if kind.builtin == NiceBuiltin.Any {
+					return true
+				}
+
+				if kind.nameless or kind.isInterface {
+					return true
+				}
+				return false
+			case Class(kind):
+				if kind == null {
+					return true
+				}
+				return kind.builtin == NiceBuiltin.Any or kind.nameless or kind.isInterface
+			case Generic(_, _):
+				return true
+			case Struct(_, _):
+				return true
+			case Nullable(inner):
+				if inner == null {
+					return true
+				}
+				return NiceType.printsAsAny(inner)
+			case Unknown(inner):
+				if inner == null {
+					return true
+				}
+				return NiceType.printsAsAny(inner)
+			case UnknownNullable(inner):
+				if inner == null {
+					return true
+				}
+				return NiceType.printsAsAny(inner)
+			case _:
+				return false
+		}
+	}
+
+	static fun isScalar(t: NiceType?): Bool {
+		let b: NiceBuiltin = NiceType.builtinOf(t)
+
+		switch b {
+			case Int: return true
+			case Int8: return true
+			case Int16: return true
+			case Int32: return true
+			case Int64: return true
+			case UInt8: return true
+			case UInt16: return true
+			case UInt32: return true
+			case UInt64: return true
+			case Float: return true
+			case Float32: return true
+			case Number: return true
+			case Bool: return true
+			case Bool32: return true
+			case Bool8: return true
+			case CBool: return true
+			case BigInt: return true
+			case SizeOfPointer: return true
+			case SignedSizeOfPointer: return true
+			case ClangChar: return true
+			case ClangWideChar: return true
+			case Void: return true
+			case _: return false
+		}
+	}
+
+	static fun isBareClass(c: NiceClass): Bool {
+		if c == null {
+			return false
+		}
+
+		switch c.builtin {
+			case Int: return true
+			case Int8: return true
+			case Int16: return true
+			case Int32: return true
+			case Int64: return true
+			case UInt8: return true
+			case UInt16: return true
+			case UInt32: return true
+			case UInt64: return true
+			case Float: return true
+			case Float32: return true
+			case Number: return true
+			case Bool: return true
+			case Bool32: return true
+			case Bool8: return true
+			case CBool: return true
+			case BigInt: return true
+			case SizeOfPointer: return true
+			case SignedSizeOfPointer: return true
+			case ClangChar: return true
+			case ClangWideChar: return true
+			case Void: return true
+			case CString8: return true
+			case CString16: return true
+			case StackAsciiString: return true
+			case HeapAsciiString: return true
+			case Embed: return true
+			case ByValue: return true
+			case ArrayByValue: return true
+			case ArrayPointer: return true
+			case ConstArrayPointer: return true
+			case RuntimeAllocated: return true
+			case _: return false
+		}
+	}
+
+	static fun builtinOf(t: NiceType?): NiceBuiltin {
+		if t == null {
+			return NiceBuiltin.None
+		}
+
+		switch t {
+			case ClassInstance(kind, _):
+				return kind == null ? NiceBuiltin.None : kind.builtin
+			case Class(kind):
+				return kind == null ? NiceBuiltin.None : kind.builtin
+			case Nullable(inner):
+				return NiceType.builtinOf(inner)
+			case Unknown(inner):
+				return NiceType.builtinOf(inner)
+			case UnknownNullable(inner):
+				return NiceType.builtinOf(inner)
+			case _:
+				return NiceBuiltin.None
+		}
+	}
+
+	static fun isBuiltin(t: NiceType?, of: NiceBuiltin): Bool {
+		if t == null {
+			return false
+		}
+
+		switch t {
+			case ClassInstance(kind, _):
+				return kind != null and kind.builtin == of
+			case Class(kind):
+				return kind != null and kind.builtin == of
+			case _:
+				return false
+		}
+	}
+
+	static fun isNullableOf(t: NiceType?, of: NiceBuiltin): Bool {
+		if t == null {
+			return false
+		}
+
+		switch t {
+			case Nullable(inner):
+				return NiceType.builtinOf(inner) == of
+			case _:
+				return false
+		}
+	}
+
+	static fun equals(a: NiceType?, b: NiceType?): Bool {
+		if a == null or b == null {
+			return a == null and b == null
+		}
+
+		if a == b {
+			return true
+		}
+
+		switch a {
+			case Constant(value):
+				switch b {
+					case Constant(other): return value == other
+					case _: return false
+				}
+			case Generic(index, name):
+				switch b {
+					case Generic(index2, name2): return index == index2 and name == name2
+					case _: return false
+				}
+			case Unknown(inner):
+				switch b {
+					case Unknown(inner2): return NiceType.equals(inner, inner2)
+					case _: return false
+				}
+			case UnknownNullable(inner):
+				switch b {
+					case UnknownNullable(inner2): return NiceType.equals(inner, inner2)
+					case _: return false
+				}
+			case Nullable(inner):
+				switch b {
+					case Nullable(inner2): return NiceType.equals(inner, inner2)
+					case _: return false
+				}
+			case Class(kind):
+				switch b {
+					case Class(kind2): return kind == kind2
+					case _: return false
+				}
+			case ClassInstance(kind, generics):
+				switch b {
+					case ClassInstance(kind2, generics2):
+						if kind != kind2 {
+							return false
+						}
+
+						if generics == null or generics2 == null {
+							return generics == null and generics2 == null
+						}
+
+						if generics.length != generics2.length {
+							return false
+						}
+
+						for i in generics.length {
+							if not NiceType.equals(generics[i], generics2[i]) {
+								return false
+							}
+						}
+						return true
+					case _: return false
+				}
+			case SuperOf(kind):
+				switch b {
+					case SuperOf(kind2): return kind == kind2
+					case _: return false
+				}
+			case Enum(kind):
+				switch b {
+					case Enum(kind2): return kind == kind2
+					case _: return false
+				}
+			case EnumInstance(kind, tag):
+				switch b {
+					case EnumInstance(kind2, tag2): return kind == kind2 and tag == tag2
+					case _: return false
+				}
+			case EnumConstructor(kind, tag):
+				switch b {
+					case EnumConstructor(kind2, tag2): return kind == kind2 and tag == tag2
+					case _: return false
+				}
+			case Function(args, returns, variadic):
+				switch b {
+					case Function(args2, returns2, variadic2):
+						if variadic != variadic2 {
+							return false
+						}
+
+						if not NiceType.equals(returns, returns2) {
+							return false
+						}
+
+						if args == null or args2 == null {
+							return args == null and args2 == null
+						}
+
+						if args.length != args2.length {
+							return false
+						}
+
+						for i in args.length {
+							if not NiceType.equals(args[i].dataType, args2[i].dataType) {
+								return false
+							}
+						}
+						return true
+					case _: return false
+				}
+			case Rest(element, native):
+				switch b {
+					case Rest(element2, native2): return native == native2 and NiceType.equals(element, element2)
+					case _: return false
+				}
+			case Struct(names, types):
+				switch b {
+					case Struct(names2, types2):
+						if names == null or names2 == null {
+							if names != names2 {
+								return false
+							}
+						} else {
+							if names.length != names2.length {
+								return false
+							}
+
+							for i in names.length {
+								if names[i] != names2[i] {
+									return false
+								}
+							}
+						}
+
+						if types == null or types2 == null {
+							return types == null and types2 == null
+						}
+
+						if types.length != types2.length {
+							return false
+						}
+
+						for i in types.length {
+							if not NiceType.equals(types[i], types2[i]) {
+								return false
+							}
+						}
+						return true
+					case _: return false
+				}
+		}
+
+		return false
+	}
+
+	static fun rest(element: NiceType, native: Bool): NiceType {
+		return NiceType.Rest(element, native)
+	}
+
+	static fun element(t: NiceType?): NiceType? {
+		if t == null {
+			return null
+		}
+
+		switch t {
+			case ClassInstance(_, generics):
+				if generics == null or generics.length == 0 {
+					return null
+				}
+				return generics[0]
+			case Nullable(inner):
+				return NiceType.element(inner)
+			case Unknown(inner):
+				return NiceType.element(inner)
+			case UnknownNullable(inner):
+				return NiceType.element(inner)
+			case _:
+				return null
+		}
+	}
+}
