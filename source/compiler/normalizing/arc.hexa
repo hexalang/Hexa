@@ -401,6 +401,24 @@ class ArcInserter {
 				return Expression.Index(this.hoistValue(this.hoistRec(base, out, true, true), out), this.hoistValue(this.hoistRec(index, out, true, true), out), t)
 			case Parenthesis(inner):
 				return Expression.Parenthesis(this.hoistRec(inner, out, true, allowRoot))
+			case UnsafeBitCast(inner, to):
+				return Expression.UnsafeBitCast(this.hoistRec(inner, out, leftmost, allowRoot), to)
+			case RemoveNullability(inner, to):
+				return Expression.RemoveNullability(this.hoistRec(inner, out, leftmost, allowRoot), to)
+			case ImplicitCast(inner, kind, to):
+				return Expression.ImplicitCast(this.hoistRec(inner, out, leftmost, allowRoot), kind, to)
+			case Unop(op, postfix, inner):
+				if postfix {
+					return Expression.Unop(op, true, this.hoistRec(inner, out, leftmost, false))
+				}
+				return Expression.Unop(op, false, this.hoistRec(inner, out, leftmost, allowRoot))
+			case Await(inner):
+				return Expression.Await(this.hoistValue(this.hoistRec(inner, out, leftmost, true), out))
+			case If(cond, a, b, t):
+				if cond == null or b == null or this.needsCondLowering(cond) {
+					return e
+				}
+				return Expression.If(this.hoistCondition(cond, out), a, b, t)
 			case _:
 				return e
 		}
@@ -462,7 +480,13 @@ class ArcInserter {
 		switch nd {
 			case Dot(b, n, t):
 				if not this.isAnyTempDynamicRead(nd) and not this.isAnyTypedDynamicRead(nd) {
-					return nd
+					if not this.isManagedDynamicRead(nd) or t == null or this.isStringType(t) {
+						return nd
+					}
+
+					let mtmp = this.unique('temp_read')
+					out.push(Statement.Var(mtmp, Expression.Dot(b, n, t), t, true))
+					return Expression.Ident(mtmp, t)
 				}
 
 				let tmp = this.unique('temp_read')
@@ -685,6 +709,47 @@ class ArcInserter {
 					return Statement.Block(ifBlock)
 				}
 				return Statement.If(this.hoistCondition(cond, out), then, else_)
+			case While(cond, body, pre):
+				if not pre {
+					return s
+				}
+
+				if this.needsCondLowering(cond) {
+					var wlow: [Statement] = []
+					let wcond = this.lowerCondToStatements(cond, wlow)
+					var wbody: [Statement] = []
+
+					for wc in wlow { wbody.push(wc) }
+					wbody.push(Statement.If(Expression.Unop(Token.KNot, false, wcond), Statement.Block([Statement.Break]), null))
+
+					switch body {
+						case Block(bels0):
+							for be0 in bels0 { wbody.push(be0) }
+						case _:
+							wbody.push(body)
+					}
+					return Statement.While(Expression.True, Statement.Block(wbody), true)
+				}
+
+				var condHoists: [Statement] = []
+				let ncond = this.hoistRec(cond, condHoists, true, true)
+
+				if condHoists.length == 0 {
+					return s
+				}
+
+				var wels: [Statement] = []
+
+				for ch in condHoists { wels.push(ch) }
+				wels.push(Statement.If(Expression.Unop(Token.KNot, false, ncond), Statement.Block([Statement.Break]), null))
+
+				switch body {
+					case Block(bels):
+						for be in bels { wels.push(be) }
+					case _:
+						wels.push(body)
+				}
+				return Statement.While(Expression.True, Statement.Block(wels), true)
 			case PlainSwitch(index, cases, stmts):
 				return Statement.PlainSwitch(this.hoistCondition(index, out), cases, stmts)
 			case PatternSwitch(index, cases, stmts, guards, binds):
@@ -732,7 +797,7 @@ class ArcInserter {
 			for v in enu.staticVars { switch v {
 					case Var(name, expr, dataType):
 						if expr != null, this.needsRefRetain(dataType), not this.isFreshOwned(expr) {
-							out.push(NiceSlot.ComplexEnumStatic(enu, name, dataType))
+							out.push(NiceSlot.EnumStatic(enu, name, dataType))
 						}
 					case _:
 				} }
@@ -742,7 +807,7 @@ class ArcInserter {
 			for v in enu.staticVars { switch v {
 					case Var(name, expr, dataType):
 						if expr != null, this.needsRefRetain(dataType), not this.isFreshOwned(expr) {
-							out.push(NiceSlot.EnumStatic(enu, name, dataType))
+							out.push(NiceSlot.ComplexEnumStatic(enu, name, dataType))
 						}
 					case _:
 				} }
@@ -869,6 +934,25 @@ class ArcInserter {
 						case _:
 					}
 					wp++
+				}
+
+				var wb = 0
+
+				while wb < els.length {
+					els[wb] = this.rebuildBodies(els[wb])
+					var hoisted: [Statement] = []
+					els[wb] = this.hoistStatementReceivers(els[wb], hoisted)
+
+					if hoisted.length > 0 {
+						var hp = 0
+
+						while hp < hoisted.length {
+							els.spliceAndInsert(wb + hp, 0, hoisted[hp])
+							hp++
+						}
+						wb += hoisted.length
+					}
+					wb++
 				}
 
 				for el in els { this.processStatement(el) } // Recurse first to handle nested
@@ -1032,18 +1116,35 @@ class ArcInserter {
 										// reach rc==0). Reads are unaffected (traversal temps still
 										// take their transient shares). See `isWeakDot`.
 										arcWeakStores++
+									} else if this.isDynamicFieldStore(left) {
+										let dynReadTy = this.guardTypeOf(this.dynStoreValueType(right), right)
+
+										if this.isOwnedBorrowedRead(right) and dynReadTy != null and this.needsRefRetain(dynReadTy) and not this.isStringType(dynReadTy) {
+											let temp_name = this.unique('temp_dyn')
+											let temp = Expression.Ident(temp_name, dynReadTy)
+											els.spliceAndInsert(i, 0, Statement.Var(temp_name, right, dynReadTy, true)) // Eval value once
+											els[i + 1] = Statement.Assign(left, temp, null)
+											els.spliceAndInsert(i + 2, 0, Statement.DeferRefDec(this.slot(temp))) // The read's share
+											i += 2 // Skip inserted
+										} else {
+											this.logDotSkip('dyn', left, fieldType)
+										}
 									} else if this.isPureTargetRead(left) {
 										if this.needsRefRetain(fieldType) {
 											let temp_name = this.unique('temp_old')
 											let temp = Expression.Ident(temp_name, fieldType)
-											els.spliceAndInsert(i, 0, Statement.Const(temp_name, left, fieldType)) // Save old field
+											els.spliceAndInsert(i, 0, Statement.Var(temp_name, left, fieldType, true)) // Save old field
 											if this.isFreshOwned(right) {
 												els.spliceAndInsert(i + 2, 0, Statement.DeferRefDec(this.slot(temp))) // Transfer +1, release old only
 												i += 2 // Skip inserted
 											} else {
-												els.spliceAndInsert(i + 2, 0, Statement.RefInc([left])) // Inc new field after assign
-												els.spliceAndInsert(i + 3, 0, Statement.DeferRefDec([temp])) // Dec old field
-												i += 3 // Skip inserted
+												let temp_new_name = this.unique('temp_new')
+												let temp_new = Expression.Ident(temp_new_name, fieldType)
+												els.spliceAndInsert(i + 1, 0, Statement.Var(temp_new_name, right, fieldType, true)) // Eval value once
+												els[i + 2] = Statement.Assign(left, temp_new, null) // Store the temp
+												els.spliceAndInsert(i + 3, 0, Statement.RefInc(this.slot(temp_new))) // Inc new field after assign
+												els.spliceAndInsert(i + 4, 0, Statement.DeferRefDec(this.slot(temp))) // Dec old field
+												i += 4 // Skip inserted
 											}
 											arcFieldStores++
 										} else {
@@ -1221,13 +1322,41 @@ class ArcInserter {
 									}
 								}
 
-										arcReturnRetains++
-										i += 1 // Skip inserted
-									} else if this.isGuardedBagLiteral(expr) or not this.isFreshOwned(expr) {
+								var retGate = retType
+								var retMirrored = false
+
+								if retType != null and not this.needsRefRetain(retType) and this.isAnyPrintedShape(retType) {
+									retGate = this.niceProject.typeAny
+									retMirrored = true
+								}
+
+								if this.needsRefRetain(retGate) {
+									if this.isOwnedBorrowedRead(expr) {
 										let tempRet = this.unique('temp_ret')
-										let nt = Expression.Ident(tempRet, retType)
-										els.spliceAndInsert(i, 0, Statement.Const(tempRet, expr, retType))
-										els.spliceAndInsert(i + 1, 0, Statement.RefInc([nt]))
+										let nt = Expression.Ident(tempRet, retGate)
+										els.spliceAndInsert(i, 0, Statement.Var(tempRet, expr, retGate, true))
+										els[i + 1] = Statement.Return(nt)
+										arcReturnReadTransfers++
+										i += 1 // Skip Const (Return needs no revisit)
+									} else if this.isLvalueExpr(expr) and not this.needsHoistForReturn(expr) and retMirrored == false {
+										switch expr {
+											case Ident(_, _):
+												els.spliceAndInsert(i, 0, Statement.RefInc(this.slot(expr)))
+												i += 1 // Skip inserted
+											case _:
+												let tempRetL = this.unique('temp_ret')
+												let ntL = Expression.Ident(tempRetL, retGate)
+												els.spliceAndInsert(i, 0, Statement.Var(tempRetL, expr, retGate, true))
+												els.spliceAndInsert(i + 1, 0, Statement.RefInc(this.slot(ntL)))
+												els[i + 2] = Statement.Return(ntL)
+												i += 2 // Skip Const + guard
+										}
+										arcReturnRetains++
+									} else if this.isGuardedBagLiteral(expr) or not this.isFreshOwned(expr) or retMirrored {
+										let tempRet = this.unique('temp_ret')
+										let nt = Expression.Ident(tempRet, retGate)
+										els.spliceAndInsert(i, 0, Statement.Var(tempRet, expr, retGate, true))
+										els.spliceAndInsert(i + 1, 0, Statement.RefInc(this.slot(nt)))
 										els[i + 2] = Statement.Return(nt)
 										arcReturnRetains++
 										i += 2 // Skip Const + guard (Return needs no revisit)
@@ -1242,7 +1371,7 @@ class ArcInserter {
 							// share too, and the catcher below guards the same set.
 							// Null-safe like Return (typeless throws ride `Any`).
 							if expr != null {
-								if not this.isLvalueExpr(expr) and (this.isGuardedBagLiteral(expr) or not this.isFreshOwned(expr)) {
+								if (not this.isLvalueExpr(expr) or this.needsHoistForReturn(expr)) and (this.isGuardedBagLiteral(expr) or not this.isFreshOwned(expr)) {
 									var throwType = this.niceTypeOf(expr) ?? this.getType(expr)
 
 									if throwType == null {
@@ -1258,13 +1387,20 @@ class ArcInserter {
 									}
 
 									if this.needsRefRetain(throwType) {
-										let tempRet = this.unique('temp_ret')
-										let nt = Expression.Ident(tempRet, throwType)
-										els.spliceAndInsert(i, 0, Statement.Const(tempRet, expr, throwType))
-										els.spliceAndInsert(i + 1, 0, Statement.RefInc([nt]))
-										els[i + 2] = Statement.Throw(nt)
-										arcThrowRetains++
-										i += 2 // Skip Const + guard (Throw needs no revisit)
+										if this.isOwnedBorrowedRead(expr) {
+											let tempRet = this.unique('temp_ret')
+											let nt = Expression.Ident(tempRet, throwType)
+											els.spliceAndInsert(i, 0, Statement.Var(tempRet, expr, throwType, true))
+											els[i + 1] = Statement.Throw(nt)
+											i += 1 // Skip Const (Throw needs no revisit)
+										} else {
+											let tempRet = this.unique('temp_ret')
+											let nt = Expression.Ident(tempRet, throwType)
+											els.spliceAndInsert(i, 0, Statement.Var(tempRet, expr, throwType, true))
+											els.spliceAndInsert(i + 1, 0, Statement.RefInc(this.slot(nt)))
+											els[i + 2] = Statement.Throw(nt)
+											i += 2 // Skip Const + guard (Throw needs no revisit)
+										}
 									}
 								} else if this.isLvalueExpr(expr) {
 									var throwTypeL = this.niceTypeOf(expr) ?? this.getType(expr)
@@ -1283,9 +1419,19 @@ class ArcInserter {
 									}
 
 									if this.needsRefRetain(throwTypeL) {
-										els.spliceAndInsert(i, 0, Statement.RefInc([expr]))
+										switch expr {
+											case Ident(_, _):
+												els.spliceAndInsert(i, 0, Statement.RefInc(this.slot(expr)))
+												i += 1 // Skip inserted
+											case _:
+												let tempThrow = this.unique('temp_ret')
+												let ntT = Expression.Ident(tempThrow, throwTypeL)
+												els.spliceAndInsert(i, 0, Statement.Var(tempThrow, expr, throwTypeL, true))
+												els.spliceAndInsert(i + 1, 0, Statement.RefInc(this.slot(ntT)))
+												els[i + 2] = Statement.Throw(ntT)
+												i += 2 // Skip Const + guard
+										}
 										arcThrowRetains++
-										i += 1 // Skip inserted
 									}
 								}
 							}
@@ -1345,8 +1491,18 @@ class ArcInserter {
 						switch body { // Bodies are `Block` here (`wrapBodyToBlock`
 							// runs before this): unshift entry prologue in place.
 							case Block(els):
-								els.unshift(Statement.DeferRefDec(param_objs)) // Mutate existing els in-place
-								els.unshift(Statement.RefInc(param_objs)) // Mutate existing els
+								var si = param_slots.length - 1
+
+								while si >= 0 {
+									els.unshift(Statement.DeferRefDec(param_slots[si])) // Mutate existing els in-place
+									si--
+								}
+								var sj = param_slots.length - 1
+
+								while sj >= 0 {
+									els.unshift(Statement.RefInc(param_slots[sj])) // Mutate existing els
+									sj--
+								}
 								// No need to re-assign s.body, as els mutated
 							case _:
 								// Unreachable for `Statement.Function` (wrapped above);
@@ -2001,7 +2157,9 @@ class ArcInserter {
 
 		if expr == null { return dataType }
 
-		if this.isAnyObjectMint(expr) { return this.typer.typeAny }
+		if this.isObjectLiteralExpr(expr) { return this.niceProject.typeAny }
+		if this.isAnyObjectMint(expr) { return this.niceProject.typeAny }
+		if this.isAnyPrintedShape(dataType) { return this.niceProject.typeAny }
 		return dataType
 	}
 
@@ -2048,7 +2206,13 @@ class ArcInserter {
 				}
 			case Dot(base, _, _):
 				let bt = this.niceTypeOf(base) ?? this.getType(base)
-				return this.isAnyPrintedShape(bt)
+
+				if bt == null {
+					return false
+				}
+				let anyPrinted = this.isAnyPrintedShape(bt)
+
+				return anyPrinted
 			case Elvis(a, b):
 				let ea = a as!Expression
 				return this.isOwnedReadOrFresh(ea) and this.isOwnedReadOrFresh(eb)
@@ -2274,29 +2438,28 @@ class ArcInserter {
 
 	/// Shared retain/release shape for container element stores (Array/Map
 	/// slots and raw container buffers): spill the value once, read the old
-	/// slot, store the temp (single rhs eval), take +1 for fresh rvalues and
-	/// retain for borrows, release the old at scope end. Returns the skip
-	/// count for the statement cursor.
-	fun emitElementStore(els: [Statement], i: Int, left: Expression, right: Expression, slotT: Type, barrier: Bool): Int {
+	fun emitElementStore(els: [Statement], i: Int, left: Expression, right: Expression, slotT: NiceType, barrier: Bool): Int {
 		let tempNew = this.unique('temp_new')
 		let tempOld = this.unique('temp_old')
 		let nt = Expression.Ident(tempNew, slotT)
 		let ot = Expression.Ident(tempOld, slotT)
-		els.spliceAndInsert(i, 0, Statement.Const(tempNew, right, slotT)) // Eval value once
-		els.spliceAndInsert(i + 1, 0, Statement.Const(tempOld, left, slotT)) // Read old slot
+		els.spliceAndInsert(i, 0, Statement.Var(tempNew, right, slotT, true)) // Eval value once
+		els.spliceAndInsert(i + 1, 0, Statement.Var(tempOld, left, slotT, true)) // Read old slot
 		els[i + 2] = Statement.Assign(left, nt, null) // Store the temp (no second rhs eval)
 
 		if this.isFreshOwned(right) {
-			els.spliceAndInsert(i + 3, 0, Statement.DeferRefDec([ot])) // Transfer +1, release old only
+			els.spliceAndInsert(i + 3, 0, Statement.DeferRefDec(this.slot(ot))) // Transfer +1, release old only
 
 			if barrier {
-				els.spliceAndInsert(i + 4, 0, Statement.DeferRefDec([nt]))
+				els.spliceAndInsert(i + 4, 0, Statement.DeferRefDec(this.slot(nt)))
 				return 4
 			}
 			return 3
-		} else {
-			els.spliceAndInsert(i + 3, 0, Statement.RefInc([nt])) // Container owns +1
-			els.spliceAndInsert(i + 4, 0, Statement.DeferRefDec([ot])) // Release old at scope end
+		}
+
+		if not barrier {
+			els.spliceAndInsert(i + 3, 0, Statement.RefInc(this.slot(nt))) // Raw slot owns nothing
+			els.spliceAndInsert(i + 4, 0, Statement.DeferRefDec(this.slot(ot))) // Release old at scope end
 			return 4
 		}
 
@@ -2470,16 +2633,8 @@ class ArcInserter {
 					return false
 				}
 
-				if c.parent != null {
-					if let atts = niceProject.mapDecorators.get(c.parent) {
-						if Decorator.getDecorator(atts, 'struct') != null {
-							return false
-						}
-
-						if Decorator.getDecorator(atts, 'union') != null {
-							return false
-						}
-					}
+				if c.struct or c.union {
+					return false
 				}
 
 				if not rcNamesBuilt {
@@ -2505,6 +2660,48 @@ class ArcInserter {
 	fun getType(node: Node): Type { // Helper, assume from typer.types or expressionType
 		// For stmt, perhaps add type to Statement variants, or use niceProject.statementType? Assume implemented
 		return this.typer.types.get(node) ?? this.expressionType.get(node) // Fallback to void or error
+	fun getType(node: Expression): NiceType {
+		return this.expressionType.get(node)
+	}
+
+	fun dynStoreValueType(e: Expression): NiceType? {
+		if e == null {
+			return null
+		}
+
+		let t: NiceType? = this.niceTypeOf(e) ?? this.getType(e)
+
+		if t != null {
+			return t
+		}
+
+		switch e {
+			case Elvis(a, b):
+				let ta = this.dynStoreValueType(a as!Expression)
+
+				if ta != null {
+					return ta
+				}
+				return this.dynStoreValueType(b as!Expression)
+			case Parenthesis(inner):
+				return this.dynStoreValueType(inner)
+			case RemoveNullability(inner, _):
+				return this.dynStoreValueType(inner)
+			case UnsafeBitCast(inner, _):
+				return this.dynStoreValueType(inner)
+			case ImplicitCast(inner, _, _):
+				return this.dynStoreValueType(inner)
+			case _:
+				return null
+		}
+	}
+
+	fun slot(e: Expression): NiceSlot {
+		switch e {
+			case Ident(name, t):
+				return NiceSlot.Local(name, t ?? this.getType(e))
+			case _:
+		}
 	}
 
 	fun unique(name: String): String { // Simple unique, assume id counter
