@@ -29,7 +29,7 @@ class Normalizer {
 	var globalAccessor = '<!--global-->' // TODO hover over string not work, but works on rigth side
 	var typer: Typer
 	var package: Package
-	var thisType: Type? = null
+	var thisType: NiceType? = null
 
 	// Hexa rest `...x: T` with `@nativeVariadic` is raw C `...`,
 	// otherwise Hexa ABI `(count, arrayptr*)` — fixed C params, NotVariadic.
@@ -290,7 +290,6 @@ class Normalizer {
 		}
 
 		niceProject.package = package
-		niceProject.typer = typer
 		// if package.define.bit64 == true {
 		if project.defines.bit64 == true {
 			niceProject.memory = Memory.Modern64
@@ -765,7 +764,7 @@ class Normalizer {
 						}
 				}
 
-				var callExpects: [Type] = []
+				var callExpects: [NiceType] = []
 
 				// D8: derive from the callee signature (Function args), not the
 				// Call node type (which is the result). Covers Ident/Dot/closures.
@@ -1087,7 +1086,7 @@ class Normalizer {
 					} }
 
 				let els = []
-				let types: [Type?] = []
+				let types: [NiceType?] = []
 
 				for e in el {
 					els.push(nodeToExpression(e))
@@ -1096,7 +1095,7 @@ class Normalizer {
 
 				// D8: box Int elements where Array<Any> is expected (hexaItems
 				// C4312). Uses explicit UnsafeBitCast so genC prints Any_fromInt.
-				var elemT: Type? = null
+				var elemT: NiceType? = null
 
 				switch typer.types.get(e) as!Type {
 					case ClassInstance(c, generics):
@@ -1340,7 +1339,7 @@ class Normalizer {
 
 				for c in cases {
 					resultType = typer.types.get(c)
-					funcType = Type.Function([], resultType, false)
+					funcType = NiceType.Function([], resultType, false)
 					caseRet.push(Node.Return(c))
 				}
 				block.push(nodeToStatement(Node.Switch(exprs, conds, guards, caseRet)))
@@ -1509,7 +1508,7 @@ class Normalizer {
 						case Var(name, expr, dataType):
 							if let parent = neverReassignedLocalParent.get(element), neverReassignedLocal.get(parent) == true {
 								// console.log(name, 'promoted to const')
-								els[i] = Statement.Const(name, expr, dataType)
+								els[i] = Statement.Var(name, expr, dataType, true)
 							}
 					}
 				}
@@ -2068,7 +2067,7 @@ class Normalizer {
 
 				// TODO shouldn't be allowed
 				var expects = []
-				var expects: [Type] = []
+				var expects: [NiceType] = []
 
 				switch typer.types.get(e) as!Type {
 					case Function(args, _): expects = args.map(arg => arg.dataType)
@@ -2254,8 +2253,8 @@ class Normalizer {
 									let it = unique('it')
 
 									return Statement.Block([
-											Statement.Var(i, Expression.Int(0), overType),
-											Statement.Var(it, nodeToExpression(over), overType),
+											Statement.Var(i, Expression.Int(0), overType, false),
+											Statement.Var(it, nodeToExpression(over), overType, false),
 											Statement.While(
 												Expression.Binop(
 													Expression.Ident(it, overType),
@@ -2276,9 +2275,9 @@ class Normalizer {
 								let finish = unique('at')
 
 								return Statement.Block([
-										Statement.Var(i, Expression.Int(0), overType),
-										Statement.Var(it, Expression.Int(0), overType),
-										Statement.Var(finish, nodeToExpression(over), overType),
+										Statement.Var(i, Expression.Int(0), overType, false),
+										Statement.Var(it, Expression.Int(0), overType, false),
+										Statement.Var(finish, nodeToExpression(over), overType, false),
 										Statement.While(
 											Expression.Binop(
 												Expression.Ident(it, overType),
@@ -2365,7 +2364,7 @@ class Normalizer {
 
 									return Statement.Block([
 											// `var over = ...expression...`
-											Statement.Var(storage, nodeToExpression(over), overTypeForArray),
+											Statement.Var(storage, nodeToExpression(over), overTypeForArray, false),
 											// `var it = over.length`
 											Statement.Var(
 												it,
@@ -2375,10 +2374,10 @@ class Normalizer {
 													typer.typeInt
 												),
 												typer.typeInt
-											),
-											// `var at = 0`
 											Statement.Var(finish, Expression.Int(0), typer.typeInt),
-											Statement.While(
+												, false),
+												// `var at = 0`
+												Statement.While(
 												// `while it > at`
 												Expression.Binop(Expression.Ident(it, typer.typeInt), Token.Greater, Expression.Ident(finish, typer.typeInt), typer.typeBool),
 												// `{`
@@ -2394,9 +2393,9 @@ class Normalizer {
 																generic[0]
 															),
 															generic[0]
-														),
-														// `by }`
-														nodeToStatement(by)
+															, false),
+															// `by }`
+															nodeToStatement(by)
 													]),
 													true)
 										])
@@ -2411,7 +2410,7 @@ class Normalizer {
 
 									return Statement.Block([
 											// `var over = ...expression...` TODO do not do if coming from `let` ident
-											Statement.Var(storage, nodeToExpression(over), overTypeForArray),
+											Statement.Var(storage, nodeToExpression(over), overTypeForArray, false),
 											// `var it = 0`
 											Statement.Var(it, Expression.Int(0), typer.typeInt),
 											// `var at = over.length`
@@ -2423,8 +2422,8 @@ class Normalizer {
 													typer.typeInt
 												),
 												typer.typeInt
-											),
-											Statement.While(
+												, false),
+												Statement.While(
 												// `while it < at`
 												Expression.Binop(Expression.Ident(it, typer.typeInt), Token.Less, Expression.Ident(finish, typer.typeInt), typer.typeBool),
 												// `{`
@@ -2438,11 +2437,11 @@ class Normalizer {
 																generic[0]
 															),
 															generic[0]
-														),
-														// `it++`
 														Statement.Increment(Expression.Ident(it, typer.typeInt)),
-														// `by }`
-														nodeToStatement(by)
+															, false),
+															// `it++`
+															// `by }`
+															nodeToStatement(by)
 													]),
 													true)
 										])
@@ -2548,7 +2547,7 @@ class Normalizer {
 						case _:
 							let next = unique('temp')
 							let nextType = typer.types.get(econd[current + 1])
-							block.push(Statement.Var(next, Expression.Null(nextType), nextType))
+							block.push(Statement.Var(next, Expression.Null(nextType), nextType, false))
 							block.push(Statement.If(
 									Expression.Binop(
 										Expression.Binop(Expression.Ident(step, typer.typeInt), Token.Equal, Expression.Int(current + 0), typer.typeBool),
@@ -2848,14 +2847,14 @@ class Normalizer {
 								for arg in args.length { switch args[arg] {
 										case Ident(name):
 											binders.push(
-												Statement.Const(
+												Statement.Var(
 													unique(name, args[arg]),
 													Expression.EnumParameter(
 														Expression.Ident(temp, typer.types.get(args[arg])),
 														arg
 													),
 													typer.types.get(args[arg])
-												)
+													, true)
 											)
 										case Underscore: { }
 										case Interval: { }
@@ -3330,9 +3329,6 @@ class Normalizer {
 		if Decorator.getDecorator(atts, 'weak') != null {
 			switch s {
 				case Var(n, _, _):
-					niceProject.weakLocals.set(n, true)
-					carryTrace.push('CARRY-LOCAL-WEAK ' + n)
-				case Const(n, _, _):
 					niceProject.weakLocals.set(n, true)
 					carryTrace.push('CARRY-LOCAL-WEAK ' + n)
 				case _:
