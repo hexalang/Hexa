@@ -637,7 +637,7 @@ class ReflectPostLowerer {
 	}
 
 	/// True for scalar (non-ARC) value types: fusing their null-var pairs
-	/// has no ARC payoff (`Int` would even ping-pong with `tryLowerIntIf`),
+	/// has no ARC payoff (`Int` would even ping-pong with `tryLowerScalarIf`),
 	/// so they keep the fallback and the census stays focused on managed
 	/// slots. Mirrors `scalarStaticForName` plus tri-state/bool shapes.
 	fun isScalarishForFusion(t: NiceType?): Bool {
@@ -1293,41 +1293,62 @@ class ReflectPostLowerer {
 				return null
 		} }
 
-	/// True for the `Int` declared target (the only scalar `printInitializer`
-	/// special-cases: `var x Int = cond ? a : b` where a branch is `Int?`).
-	fun isIntTarget(t: NiceType?): Bool {
+	fun scalarSlotOf(t: NiceType?): NiceType? {
 		if t == null {
-			return false
-		}
-
-		return NiceType.isBuiltin(t, NiceBuiltin.Int)
-	}
-
-	/// Trial lowering (#2): `Var/Const/Assign/Return` with `Int` target and
-	/// an `If` value becomes a hoisted temp + `If` statement with per-branch
-	/// `Assign`s. Each branch then converts toward `Int` through the normal
-	/// `Assign` path instead of the outer `forcedCast` truncating a pointer
-	/// (`C4311`). Same shape as `tryLowerArrayAny`: no field gates,
-	/// any branch type works (same converter the fallback applies).
-	/// Non-hoistable positions keep the genC `printInitializer` fallback.
-	fun tryLowerIntIf(e: Expression, targetIsInt: Bool): Expression? {
-		if not targetIsInt {
 			return null
 		}
 
-		switch e {
-			case If(cond, eif, eelse, _):
-				intIfSites++
+		switch t {
+			case Nullable(_):
+				return null
+			case _:
+		}
 
-				if not hoistable {
-					traceLog('REFLECT-POST-KEPT intIf no-hoist position')
+		if not NiceType.isScalar(t) {
+			return null
+		}
+
+		if NiceType.isBuiltin(t, NiceBuiltin.Void) or NiceType.isBuiltin(t, NiceBuiltin.BigInt) {
+			return null
+		}
+		return t
+	}
+
+	fun scalarZeroOf(t: NiceType): Expression {
+		if NiceType.isBuiltin(t, NiceBuiltin.Bool) or NiceType.isBuiltin(t, NiceBuiltin.Bool8) or NiceType.isBuiltin(t, NiceBuiltin.Bool32) or NiceType.isBuiltin(t, NiceBuiltin.CBool) {
+			return Expression.False
+		}
+
+		if NiceType.isBuiltin(t, NiceBuiltin.Float) or NiceType.isBuiltin(t, NiceBuiltin.Float32) or NiceType.isBuiltin(t, NiceBuiltin.Number) {
+			return Expression.Float(0.0)
+		}
+		return Expression.Int(0)
+	}
+
+	fun tryLowerScalarIf(e: Expression, slotT: NiceType?): Expression? {
+		switch e {
+			case If(cond, eif, eelse, result):
+				var slot: NiceType? = this.scalarSlotOf(slotT)
+
+				if slot == null {
+					slot = this.scalarSlotOf(result)
+				}
+
+				if slot == null {
 					return null
 				}
 
-				let intT = niceProject.typeInt
+				let useT: NiceType = slot
+				intIfSites++
+
+				if not hoistable {
+					return null
+				}
+
 				let pst = '$pst' + tempId
 				tempId++
 				hoisted.push(Statement.Var(pst, Expression.Int(0), intT, false))
+				hoisted.push(Statement.Var(pst, this.scalarZeroOf(useT), useT, false))
 				let savedA = drainHoisted()
 				var blockA: [Statement] = []
 
@@ -1336,7 +1357,7 @@ class ReflectPostLowerer {
 				}
 
 				restoreHoisted(savedA)
-				blockA.push(Statement.Assign(Expression.Ident(pst, intT), eif, null))
+				blockA.push(Statement.Assign(Expression.Ident(pst, useT), eif, null))
 				let savedB = drainHoisted()
 				var blockB: [Statement] = []
 
@@ -1345,11 +1366,206 @@ class ReflectPostLowerer {
 				}
 
 				restoreHoisted(savedB)
-				blockB.push(Statement.Assign(Expression.Ident(pst, intT), eelse, null))
+				blockB.push(Statement.Assign(Expression.Ident(pst, useT), eelse, null))
 				hoisted.push(Statement.If(cond, Statement.Block(blockA), Statement.Block(blockB)))
 				intIfLowered++
-				traceLog('REFLECT-POST-LOWERED intIf->temp')
-				return Expression.Ident(pst, intT)
+				return Expression.Ident(pst, useT)
+			case _:
+				return null
+		}
+	}
+
+	fun isDynPrintedBase(base: Expression): Bool {
+		let bt = baseTypeOf(base)
+
+		if bt == null {
+			return true
+		}
+
+		return NiceType.printsAsAny(bt)
+	}
+
+	fun isDynStrIndexRead(e: Expression): Bool {
+		switch e {
+			case Index(base, idx, _):
+				if not isDynPrintedBase(base) {
+					return false
+				}
+
+				let kt = baseTypeOf(idx)
+
+				if NiceType.isBuiltin(kt, NiceBuiltin.String) {
+					return true
+				}
+				return NiceType.isBuiltin(NiceType.unwrapNullable(kt), NiceBuiltin.String)
+			case _:
+				return false
+		}
+	}
+
+	fun armHasUnownedRead(e: Expression?): Bool {
+		if e == null {
+			return false
+		}
+
+		switch e {
+			case Dot(base, _, _):
+				if isDynPrintedBase(base) {
+					return true
+				}
+				return armHasUnownedRead(base)
+			case Index(base, idx, _):
+				if isDynStrIndexRead(e) {
+					return true
+				}
+				return armHasUnownedRead(base) or armHasUnownedRead(idx)
+			case StringIndex(base, idx, _):
+				return armHasUnownedRead(base) or armHasUnownedRead(idx)
+			case Parenthesis(inner):
+				return armHasUnownedRead(inner)
+			case UnsafeBitCast(inner, _):
+				return armHasUnownedRead(inner)
+			case RemoveNullability(inner, _):
+				return armHasUnownedRead(inner)
+			case ImplicitCast(inner, _, _):
+				return armHasUnownedRead(inner)
+			case Binop(a, _, b, _):
+				if armHasUnownedRead(a) {
+					return true
+				}
+
+				return armHasUnownedRead(b)
+			case StringConcatenation(a, b):
+				return armHasUnownedRead(a) or armHasUnownedRead(b)
+			case Unop(_, _, inner):
+				return armHasUnownedRead(inner)
+			case Call(callee, args, _, _, _):
+				if armHasUnownedRead(callee) {
+					return true
+				}
+
+				for a in args {
+					if armHasUnownedRead(a) {
+						return true
+					}
+				}
+
+				return false
+			case New(callee, args, _):
+				if armHasUnownedRead(callee) {
+					return true
+				}
+
+				for a in args {
+					if armHasUnownedRead(a) {
+						return true
+					}
+				}
+
+				return false
+			case Array(vals, _):
+				for v in vals {
+					if armHasUnownedRead(v) {
+						return true
+					}
+				}
+
+				return false
+			case Object(_, vals, _):
+				for v in vals {
+					if armHasUnownedRead(v) {
+						return true
+					}
+				}
+
+				return false
+			case Map(ks, vs, _, _, _):
+				for k in ks {
+					if armHasUnownedRead(k) {
+						return true
+					}
+				}
+
+				for v in vs {
+					if armHasUnownedRead(v) {
+						return true
+					}
+				}
+
+				return false
+			case If(c, a, b, _):
+				if armHasUnownedRead(c) or armHasUnownedRead(a) {
+					return true
+				}
+				return armHasUnownedRead(b)
+			case Elvis(a, b):
+				return armHasUnownedRead(a as!Expression) or armHasUnownedRead(b as!Expression)
+			case Await(inner):
+				return armHasUnownedRead(inner)
+			case Spread(inner):
+				return armHasUnownedRead(inner)
+			case EnumTag(inner):
+				return armHasUnownedRead(inner)
+			case EnumParameter(inner, _):
+				return armHasUnownedRead(inner)
+			case Enum(_, _, tag, args):
+				if armHasUnownedRead(tag) {
+					return true
+				}
+
+				for a in args {
+					if armHasUnownedRead(a) {
+						return true
+					}
+				}
+
+				return false
+			case Assignop(n, _, v):
+				return armHasUnownedRead(n) or armHasUnownedRead(v)
+			case NativeOperator(_, args, _, _, _):
+				for a in args {
+					if armHasUnownedRead(a) {
+						return true
+					}
+				}
+
+				return false
+			case _:
+				return false
+		}
+	}
+
+	fun tryLowerManagedIf(e: Expression, slotT: NiceType?): Expression? {
+		switch e {
+			case If(cond, eif, eelse, _):
+				if eelse == null {
+					return null
+				}
+
+				if slotT == null or not NiceType.printsAsAny(slotT) {
+					return null
+				}
+
+				if not armHasUnownedRead(eif) and not armHasUnownedRead(eelse as!Expression) {
+					return null
+				}
+				managedIfSites++
+
+				if not hoistable {
+					return null
+				}
+
+				let useT: NiceType = this.niceProject.typeAny
+				let pst = '$pst' + tempId
+				tempId++
+				hoisted.push(Statement.Var(pst, Expression.Null(useT), useT, false))
+				var blockA: [Statement] = []
+				blockA.push(Statement.Assign(Expression.Ident(pst, useT), eif, null))
+				var blockB: [Statement] = []
+				blockB.push(Statement.Assign(Expression.Ident(pst, useT), eelse as!Expression, null))
+				hoisted.push(Statement.If(cond, Statement.Block(blockA), Statement.Block(blockB)))
+				managedIfLowered++
+				return Expression.Ident(pst, useT)
 			case _:
 				return null
 		}
@@ -1445,7 +1661,7 @@ class ReflectPostLowerer {
 				}
 
 				let loweredArgs = lowerCallObjectArgs(na, expects, nc, kind)
-				return Statement.Call(nc, loweredArgs, expects, kind)
+				return Statement.Call(nc, this.lowerScalarIfArgs(loweredArgs, expects), expects, kind)
 			case Var(name, expr, dataType, isConst):
 				let ne = rewriteExpr(expr)
 				scopeBind(name, isConst, dataType)
@@ -1454,7 +1670,11 @@ class ReflectPostLowerer {
 					return Statement.Var(name, arr, dataType, isConst)
 				}
 
-				if let tmp = tryLowerIntIf(ne, isIntTarget(dataType)) {
+				if let tmp = tryLowerScalarIf(ne, scalarSlotOf(dataType)) {
+					return Statement.Var(name, tmp, dataType, isConst)
+				}
+
+				if let tmp = tryLowerManagedIf(ne, dataType) {
 					return Statement.Var(name, tmp, dataType, isConst)
 				}
 
@@ -1476,8 +1696,12 @@ class ReflectPostLowerer {
 					}
 				}
 
-				if currentReturn != null, isIntTarget(currentReturn) {
-					if let tmp = tryLowerIntIf(ne, true) {
+				if currentReturn != null {
+					if let tmp = tryLowerScalarIf(ne, scalarSlotOf(currentReturn)) {
+						return Statement.Return(tmp)
+					}
+
+					if let tmp = tryLowerManagedIf(ne, currentReturn) {
 						return Statement.Return(tmp)
 					}
 				}
@@ -1504,7 +1728,11 @@ class ReflectPostLowerer {
 					return Statement.Assign(nn, arr, to)
 				}
 
-				if let tmp = tryLowerIntIf(nv, isIntTarget(baseTypeOf(nn))) {
+				if let tmp = tryLowerScalarIf(nv, scalarSlotOf(baseTypeOf(nn))) {
+					return Statement.Assign(nn, tmp, to)
+				}
+
+				if let tmp = tryLowerManagedIf(nv, baseTypeOf(nn)) {
 					return Statement.Assign(nn, tmp, to)
 				}
 
@@ -1710,7 +1938,7 @@ class ReflectPostLowerer {
 				return Expression.StringIndex(rewriteExpr(expr), rewriteExpr(index), result)
 			case Call(callee, args, result, kind, expects):
 				let nc = rewriteExpr(callee)
-				let na = lowerCallObjectArgs(rewriteExprList(args), expects, nc, kind)
+				let na = lowerCallObjectArgs(this.lowerScalarIfArgs(rewriteExprList(args), expects), expects, nc, kind)
 
 				if let lowered = lowerScalarToString(nc, na, result) {
 					return lowered
@@ -1824,4 +2052,26 @@ class ReflectPostLowerer {
 
 				return e
 		} }
+	fun lowerScalarIfArgs(args: [Expression], expects: [NiceType]): [Expression] {
+		var out: [Expression] = []
+		var k = 0
+
+		while k < args.length {
+			var want: NiceType? = null
+
+			if k < expects.length {
+				want = expects[k]
+			}
+
+			if let low = this.tryLowerScalarIf(args[k], this.scalarSlotOf(want)) {
+				out.push(low)
+			} else if let low2 = this.tryLowerManagedIf(args[k], want) {
+				out.push(low2)
+			} else {
+				out.push(args[k])
+			}
+			k++
+		}
+		return out
+	}
 }
