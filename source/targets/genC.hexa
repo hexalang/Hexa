@@ -1261,7 +1261,7 @@ class GenCxx {
 						if let n = argvApplyName(ft) {
 							thunk = n
 						}
-						boxed = 'Any_boxFatPair_((void(*)())(self->' + fn + '$f_), self->' + fn + '$e_, ' + thunk + ')'
+						boxed = 'Any_boxFatPairOwned_((void(*)())(self->' + fn + '$f_), self->' + fn + '$e_, ' + thunk + ')'
 					} else {
 						if not this.canBoxFieldToAny(ft) {
 							continue
@@ -1275,7 +1275,13 @@ class GenCxx {
 						}
 						continue
 					}
-					out.push('\tif (k_ == ' + printExpression(Expression.String(fn)) + ') ' + hlb + ' return ' + boxed + '; ' + hrb + hnl)
+					let retainRead = this.isRcSlotType(ft)
+
+					if retainRead {
+						out.push('\tif (k_ == ' + printExpression(Expression.String(fn)) + ') ' + hlb + ' Any_* dv_ = ' + boxed + '; Any_refCounted_(dv_); return dv_; ' + hrb + hnl)
+					} else {
+						out.push('\tif (k_ == ' + printExpression(Expression.String(fn)) + ') ' + hlb + ' return ' + boxed + '; ' + hrb + hnl)
+					}
 				}
 
 				// F10.4: bound METHOD values. The whole Perfide UI is
@@ -2338,6 +2344,34 @@ class GenCxx {
 	/// see `normalizing/reflectPost.hexa`. Runs after ClosureLifter,
 	/// before ArcInserter.
 	var reflectPostEnabled = true
+	var srcMapOn Bool = false
+	var srcMapResolved Bool = false
+
+	fun srcMapEnabled(): Bool {
+		if not srcMapResolved {
+			srcMapResolved = true
+
+			if process.env['HEXA_SRCMAP'] == '1' {
+				srcMapOn = true
+			}
+		}
+		return srcMapOn
+	}
+
+	fun srcMark(s: Statement): String {
+		if not this.srcMapEnabled() {
+			return ''
+		}
+
+		if s == null {
+			return ''
+		}
+
+		if let p = project.statementPosition.get(s) {
+			return '/*@L' + p.fileName + ':' + p.line + '*/'
+		}
+		return ''
+	}
 
 	// Surrounds with { brackets } single statement
 	// TODO rename to printAsBlock
@@ -2443,7 +2477,7 @@ class GenCxx {
 
 				for s in els {
 					if s != null {
-						r += '\n' + tabs + printStatement(s) + ';'
+						r += '\n' + tabs + srcMark(s) + printStatement(s) + ';'
 					}
 				}
 				return r
@@ -2484,14 +2518,14 @@ class GenCxx {
 						case Statements(els):
 							for s in els {
 								if s != null {
-									r += '\n' + tabs + printMetaBlock(s) + ';'
+									r += '\n' + tabs + srcMark(s) + printMetaBlock(s) + ';'
 								}
 							}
 						case _:
 							// TODO r could be a rope/join
 							// ^ interesting idea is rope-promotion,
 							// cause r never leaves owning block (in js too)
-							r += '\n' + tabs + printMetaBlock(e) + ';'
+							r += '\n' + tabs + srcMark(e) + printMetaBlock(e) + ';'
 					} }
 
 				popTab()
@@ -2509,8 +2543,8 @@ class GenCxx {
 					if expr == null {
 						return ''
 					}
-
-					return printExpression(expr)
+					let discarded = printExpression(expr)
+					return discardDynGuard(discarded)
 				}
 
 				// S3b F1.6: function-typed bindings double up (`name$ptr_` +
@@ -2559,11 +2593,11 @@ class GenCxx {
 
 									let valueType = generics[0]
 
-									if generics[0] == project.typer.typeUInt8 {
+									if NiceType.isBuiltin(generics[0], NiceBuiltin.UInt8) {
 										return stringifyType(valueType) + ' ' + name + '_' + arraySize + ' = "' + string + '"'
 									}
 
-									if generics[0] == project.typer.typeUInt16 {
+									if NiceType.isBuiltin(generics[0], NiceBuiltin.UInt16) {
 										return stringifyType(valueType) + ' ' + name + '_' + arraySize + ' = L"' + string + '"'
 									}
 
@@ -2589,7 +2623,7 @@ class GenCxx {
 						}
 				}
 
-				return stringifyType(dataType) + ' ' + name + '_' + (expr == null? '' : ' = ' + printInitializerStored(dataType, expr))
+				return stringifyType(dataType) + ' ' + name + '_' + (expr == null? '' : ' = ' + mintGuardAnyText(printInitializerStored(dataType, expr)))
 
 				// case Function(name, expr, args, defaults, types, returns):
 				// return printType(returns) + ' _x' + name + printFunctionArguments(args, defaults, types) + ' ' + printBlock(expr)
@@ -2716,11 +2750,6 @@ class GenCxx {
 				if closureBaseName(e) != null {
 					return (closureBaseName(e) as!String) + '_' + printCallArguments(args, expectsOrDerived(expects, e))
 				}
-				// S3b: calls through inline-struct fields print thin-member +
-				// explicit env (structs emit single members, no pairs).
-				if isStructDotCall(e) {
-					return printStructDotCall(e, args, expectsOrDerived(expects, e))
-				}
 				// S3b: method Dots typed as non-virtual still dispatch via the
 				// vtable (the typer only marks some sites VirtualMethod).
 				var effKind = effCallKind(e, kind)
@@ -2728,7 +2757,7 @@ class GenCxx {
 				// value may be a bag whose function fields are boxed pairs
 				// (the fat path would read struct slots off it).
 				if isInterfaceBase(e) {
-					return printDynamicCall(e, args, expectsOrDerived(expects, e))
+					return discardDynGuard(printDynamicCall(e, args, expectsOrDerived(expects, e)))
 				}
 				// S3b F1.6: fat pair-held callees (params/locals/globals, field
 				// Dots) call `ptr_(env_, args...)`. Methods stay on the vtable
@@ -2750,7 +2779,7 @@ class GenCxx {
 								// A raw `Any_dynGet_(...)(args)` call would not even
 								// compile (`Any_*` is not callable, C2064).
 								if isDynamic(valueType(expr)) {
-									return printDynamicCall(e, args, expectsOrDerived(expects, e))
+									return discardDynGuard(printDynamicCall(e, args, expectsOrDerived(expects, e)))
 								}
 
 								// Scalar receivers (`x.toString()` on `Int`) have
@@ -2817,7 +2846,7 @@ class GenCxx {
 				// is not valid C++ even with `Any_::operator()`, so it wraps
 				// in the call proxy (declared types decide, see helper)
 				if isDynamicCallee(e) {
-					return printDynamicCall(e, args, expectsOrDerived(expects, e))
+					return discardDynGuard(printDynamicCall(e, args, expectsOrDerived(expects, e)))
 				}
 
 				return '/*DYNRAW*/' + printExpression(e) + printCallArguments(args, expectsOrDerived(expects, e))
@@ -2897,14 +2926,14 @@ class GenCxx {
 						// Dynamic
 						let dataType = getType(expr)
 
-						if ((dataType == project.typer.typeAny) or (dataType == null)) {
+						if ((NiceType.isBuiltin(dataType, NiceBuiltin.Any)) or (dataType == null)) {
 							// console.log('eeeeee', expr)
 							// `static var` TODO describe logic more obviously
 							switch expr {
 								case Ident(named): {
 										if DataHelper.isTitleCase(named) {
 											// TODO proper conversion type in `printTypeConverter` of assigned field
-											return printExpression(expr) + '$' + name + '_ = ' + printInitializerStored(getType(a), v)
+											return printExpression(expr) + '$' + name + '_ = ' + mintGuardAnyText(printInitializerStored(getType(a), v))
 											// printExpression(v)
 										}
 									}
@@ -2925,32 +2954,10 @@ class GenCxx {
 									dynVal = printToAnyConverter(printExpression(v), getType(v))
 								}
 							}
-							return anyDynSetStr(printExpression(expr), name, dynVal)
+							return anyDynSetStr(printExpression(expr), name, mintGuardAnyText(storeBirthGuard(v, dynVal)))
 						}
 
-						// F10 interface member write: bags store through the
-						// linear string-keyed set; interface structs store the
-						// DECL-order slot (an lvalue the read-ternary form can
-						// never be). Base and value hoist once each (same
-						// pattern as the dynamic Assignop arm below).
 						if isInterfaceType(dataType) {
-							let ibt = tempId++
-							let btmp = '_$ib' + ibt
-							let vtmp = '_$iv' + ibt
-							let rT = stringifyType(dataType)
-							let cb = String.fromCharCode(123)
-							let cc = String.fromCharCode(125)
-							var ifaceVal = printToAnyConverter(printExpression(v), getType(v))
-
-							if let objLit = printObjectAs(project.typer.typeAny, v) {
-								ifaceVal = objLit
-							} else if isBoxableFat(v) {
-								ifaceVal = 'Any_boxFatPair_((void(*)())(' + fatPtrStr(v) + '), ' + fatEnvStr(v) + ', ' + fatThunkStr(v) + ')'
-							}
-							metaBlock.push(rT + ' ' + btmp + ' = ' + printExpression(expr))
-							metaBlock.push('Any_* ' + vtmp + ' = ' + ifaceVal)
-							metaBlock.push('if (' + btmp + ' != nullptr && ((const void**)(' + btmp + '))[0] == (const void*)(&AnyObject__$)) ' + cb + ' ' + anyDynSetStr('(Any_*)(' + btmp + ')', name, vtmp) + '; ' + cc + ' else ' + cb + ' ((' + rT + ')(' + btmp + '))->' + name + '_ = ' + printTypeConverter(vtmp, project.typer.typeAny, getType(a)) + '; ' + cc)
-							return '(void)0'
 							return printIfaceAssign(expr, name, getType(a), v)
 						}
 					case Index(expr, index):
@@ -2964,10 +2971,10 @@ class GenCxx {
 						if isDynamic(exprType) {
 							let idxT = getType(index)
 							var isStrKey = false
-							if idxT == project.typer.typeString {
+							if NiceType.isBuiltin(idxT, NiceBuiltin.String) {
 								isStrKey = true
 							} else {
-								if Type.unwrapNullable(idxT) == project.typer.typeString {
+								if NiceType.isBuiltin(NiceType.unwrapNullable(idxT), NiceBuiltin.String) {
 									isStrKey = true
 								}
 							}
@@ -2980,46 +2987,17 @@ class GenCxx {
 								} else if isBoxableFat(v) {
 									dynVal = 'Any_boxFatPair_((void(*)())(' + fatPtrStr(v) + '), ' + fatEnvStr(v) + ', ' + fatThunkStr(v) + ')'
 								}
-								return 'Any_dynSet_((Any_*)(' + printExpression(expr) + '), ' + printExpression(index) + ', ' + dynVal + ')'
+								return 'Any_dynSet_((Any_*)(' + printExpression(expr) + '), ' + printExpression(index) + ', ' + mintGuardAnyText(storeBirthGuard(v, dynVal)) + ')'
 							}
 
-							if isPureIsReceiver(expr) {
-								var dynVal2 = printToAnyConverter(printExpression(v), getType(v))
 							var dynVal2 = printToAnyConverter(printExpression(v), getType(v))
 
-								if let objLit2 = printObjectAs(project.typer.typeAny, v) {
-									dynVal2 = objLit2
-								} else if isBoxableFat(v) {
-									dynVal2 = 'Any_boxFatPair_((void(*)())(' + fatPtrStr(v) + '), ' + fatEnvStr(v) + ')'
-								}
-								let recvS = printExpression(expr)
-								let idxS = printExpression(index)
-								let directW = 'Any_dynSet_((Any_*)(' + recvS + '), (String_*)(' + idxS + '), ' + dynVal2 + ')'
-								let legacyW = printExpression(Expression.Call(
-										Expression.Dot(expr, 'set', null),
-										[index, v],
-										project.typer.typeVoid,
-										CallKind.Function,
-										[]
-									))
-								let cb2 = String.fromCharCode(123)
-								let cc2 = String.fromCharCode(125)
-								metaBlock.push('if (Any_isObject_((Any_*)(' + recvS + ')) ' + cb2 + ' ' + directW + '; ' + cc2 + ' else ' + cb2 + ' ' + legacyW + '; ' + cc2)
-								return '(void)0'
-							if let objLit2 = printObjectAs(project.typer.typeAny, v) {
+							if let objLit2 = printObjectAs(project.typeAny, v) {
 								dynVal2 = objLit2
 							} else if isBoxableFat(v) {
 								dynVal2 = 'Any_boxFatPair_((void(*)())(' + fatPtrStr(v) + '), ' + fatEnvStr(v) + ', ' + fatThunkStr(v) + ')'
 							}
-							return printExpression(Expression.Call(
-									Expression.Dot(expr, 'set', null /*TODO*/),
-									[index, v],
-									project.typer.typeVoid,
-									CallKind.Function,
-									[]
-								))
-							return 'Any_indexSet_((Any_*)(' + printExpression(expr) + '), (Any_*)(' + printExpression(index) + '), ' + dynVal2 + ')'
-							return 'Any_indexSet_((Any_*)(' + printExpression(expr) + '), ' + printToAnyConverter(printExpression(index), idxT) + ', ' + dynVal2 + ')'
+							return 'Any_indexSet_((Any_*)(' + printExpression(expr) + '), ' + printToAnyConverter(printExpression(index), idxT) + ', ' + mintGuardAnyText(storeBirthGuard(v, dynVal2)) + ')'
 						}
 
 						switch NiceType.unwrapNullable(exprType) {
@@ -3027,7 +3005,7 @@ class GenCxx {
 								// Containers with a `set` method (Array, Map)
 								// write through it — raw `expr[i] = v` is only
 								// for pointer shaped storage
-								if kind.fields.get('set') == ClassTypeField.Method {
+								if kind.fields.get('set') == NiceMemberKind.Method {
 									var keyType = project.typeInt
 									var valueType: NiceType? = null
 
@@ -3139,11 +3117,6 @@ class GenCxx {
 							return anyDynSetStr(btmp, name, anyDynGetStr(btmp, name))
 						}
 
-						// F10 interface receiver: bags keep the documented
-						// dynamic no-op (read back — real arithmetic is F10
-						// content reflection); interface structs do the REAL
-						// op on their slot (an lvalue). Base + value hoist
-						// once each.
 						if isInterfaceType(valueType(base)) {
 							let rT = stringifyType(valueType(base))
 							let iot = tempId++
@@ -3152,7 +3125,6 @@ class GenCxx {
 							let cb = String.fromCharCode(123)
 							let cc = String.fromCharCode(125)
 							metaBlock.push(rT + ' ' + btmp + ' = ' + printExpression(base))
-							metaBlock.push('Any_* ' + vtmp + ' = ' + printToAnyConverter(printExpression(value), valueType(value)))
 							return 'if (' + btmp + ' != nullptr && ((const void**)(' + btmp + '))[0] == (const void*)(&AnyObject__$)) ' + cb + ' ' + anyDynSetStr('(Any_*)(' + btmp + ')', name, anyDynGetStr('(Any_*)(' + btmp + ')', name)) + '; ' + cc + ' else ' + cb + ' ((((' + rT + ')(' + btmp + '))->' + name + '_ ' + Token.stringify(op) + '= ' + printTypeConverter(vtmp, project.typer.typeAny, getType(a)) + '); ' + cc
 							metaBlock.push('(void)(' + printExpression(value) + ')')
 							return anyDynSetStr('(Any_*)(' + btmp + ')', name, anyDynGetStr('(Any_*)(' + btmp + ')', name))
@@ -3160,7 +3132,7 @@ class GenCxx {
 					case _:
 				}
 
-				if getType(a) == project.typer.typeString, op == Token.Add {
+				if NiceType.isBuiltin(getType(a), NiceBuiltin.String), op == Token.Add {
 					switch a {
 						case Index(expr, index): {
 								// Cache `index` to not re-evaluate twice
@@ -3522,7 +3494,7 @@ class GenCxx {
 			case Spread(inner):
 				switch NiceType.unwrapNullable(valueType(inner)) {
 					case ClassInstance(classType, _):
-						if classType.name == 'Array' { return inner }
+						if classIsBuiltin(classType, NiceBuiltin.Array) { return inner }
 					case _:
 				}
 			case _:
@@ -3532,6 +3504,10 @@ class GenCxx {
 
 	fun isRestSpread(arg: Expression): Bool { switch arg {
 			case Spread(inner):
+				switch getType(inner) {
+					case _:
+				}
+
 				switch valueType(inner) {
 					case Rest(_, _): return true
 					case _:
@@ -3713,11 +3689,11 @@ class GenCxx {
 				// Previously only the ptr half survived. Leaf shapes only
 				// (composites have no addressable pair — see isBoxableFat).
 				if i < exp.length, stringifyType(exp[i]) == 'Any_*', isBoxableFat(args[i]) or isBareFunctionDesignator(args[i]) {
-					results.push(anyArgBox(args[i]))
+					results.push(mintGuardAnyText(anyArgBox(args[i])))
 					continue
 				}
 
-				let printedArg = printTypeConverter(printExpression(args[i]), valueType(args[i]), exp[i])
+				let printedArg = this.convGuarded(printExpression(args[i]), valueType(args[i]), exp[i], args[i])
 				results.push(mintGuardText(args[i], exp[i], printedArg))
 			}
 
@@ -4202,7 +4178,16 @@ class GenCxx {
 		if closureBaseName(e) != null, not isBoxableFat(e) {
 			return boxFatPair(e)
 		}
-		return anyBox(e)
+		let text = anyBox(e)
+
+		if not noMetaHoist, text.startsWith('Any_boxFloat_(') {
+			let tid = tempId++
+			let tmp = '_$fb' + tid
+			metaBlock.push('Any_* ' + tmp + ' = ' + text)
+			metaBlock.push('HexaDeferCountedDecPtr_ ' + tmp + 'g((void**)&(' + tmp + '))')
+			return tmp
+		}
+		return text
 	}
 
 	/// F10 (target-c.md): TypeScript-like interface semantics — the value
@@ -4216,9 +4201,9 @@ class GenCxx {
 
 		switch NiceType.unwrapNullable(t) {
 			case Class(kind):
-				return kind.kind == ClassKind.Interface
+				return kind.isInterface
 			case ClassInstance(kind, _):
-				return kind.kind == ClassKind.Interface
+				return kind.isInterface
 			case Struct(_, _):
 				return true
 			case _:
@@ -4249,6 +4234,11 @@ class GenCxx {
 		let iht = tempId++
 		let itmp = '_$ib' + iht
 		metaBlock.push(rT + ' ' + itmp + ' = ' + indexReceiver(base))
+		let ixOwned = not noMetaHoist and isOwnedIndexRead(base)
+
+		if not noMetaHoist, rT == 'Any_*', not ixOwned, ifaceReceiverOwned(base) {
+			metaBlock.push('HexaDeferCountedDecPtr_ ' + itmp + 'g((void**)&(' + itmp + '))')
+		}
 		return printIfaceFieldOn(itmp, name, memberT)
 	}
 
@@ -4305,10 +4295,8 @@ class GenCxx {
 		let cb = String.fromCharCode(123)
 		let cc = String.fromCharCode(125)
 		let q = String.fromCharCode(34)
-		var ifaceVal = printToAnyConverter(printExpression(v), getType(v))
 		var destT = project.typeAny
 
-		if let objLit = printObjectAs(project.typer.typeAny, v) {
 		if let mt = memberT {
 			destT = mt
 		}
@@ -4321,17 +4309,16 @@ class GenCxx {
 		} else {
 			ifaceVal = printToAnyConverter(printExpression(v), getType(v))
 		}
-		metaBlock.push(rT + ' ' + btmp + ' = ' + printExpression(expr))
-		metaBlock.push('Any_* ' + vtmp + ' = ' + ifaceVal)
-		let hiddenSet = 'HexaReflectFor_(((const void**)(' + btmp + '))[0])->dyn_set_((void*)(' + btmp + '), ' + printExpression(Expression.String(name)) + ', ' + vtmp + ')'
-		var oldStore = ''
+		metaBlock.push(rT + ' ' + btmp + ' = ' + indexReceiver(expr))
+		let ixbOwned = isOwnedIndexRead(expr)
 
-		if isFatValueType(memberT) {
-			let ftmp = '_$if' + iat
-			metaBlock.push('FatPair_* ' + ftmp + ' = (FatPair_*)(' + vtmp + ')')
-			oldStore = '(((' + rT + ')(' + btmp + '))->' + name + '$f_ = ' + ftmp + '->impl_)' + '; ' + '(((' + rT + ')(' + btmp + '))->' + name + '$e_ = ' + ftmp + '->env_)'
-		} else {
-			oldStore = '(((' + rT + ')(' + btmp + '))->' + name + '_ = ' + printTypeConverter(vtmp, project.typer.typeAny, memberT) + ')'
+		if not noMetaHoist, rT == 'Any_*', not ixbOwned, ifaceReceiverOwned(expr) {
+			metaBlock.push('HexaDeferCountedDecPtr_ ' + btmp + 'g((void**)&(' + btmp + '))')
+		}
+		metaBlock.push('Any_* ' + vtmp + ' = ' + ifaceVal)
+
+		if isHeapMintText(ifaceVal) or (not noMetaHoist and isEmptyContainerLiteral(v)) {
+			metaBlock.push('HexaDeferCountedDecPtr_ ' + vtmp + 'g((void**)&(' + vtmp + '))')
 		}
 		let structElse = 'if (HexaHasReflect_(((const void**)(' + btmp + '))[0])) ' + cb + ' ' + hiddenSet + '; ' + cc + ' else ' + cb + ' ' + oldStore + '; ' + cc
 		metaBlock.push('if (' + btmp + ' != nullptr && ((const void**)(' + btmp + '))[0] == (const void*)(&AnyObject__$)) ' + cb + ' ' + anyDynSetStr('(Any_*)(' + btmp + ')', name, vtmp) + '; ' + cc + ' else ' + cb + ' ' + structElse + ' ' + cc)
@@ -4723,6 +4710,7 @@ class GenCxx {
 					}
 			} }
 		let ft = ftype as!Type
+		let ft = ftype as!NiceType
 		var fargs: [NiceFunctionArgument] = []
 		var frets: NiceType = project.typeAny
 
@@ -4813,8 +4801,8 @@ class GenCxx {
 
 	/// S3b: true if Dot(base, name) is a fat PAIR access (double slot).
 	/// Methods live in the vtable (F6), statics stay thin, dynamic receivers
-	/// route via reflection, and inline structs emit single members (their
-	/// calls pass the env explicitly instead — see printStructDotCall).
+	/// route via reflection (a structural value is an `Any`-held bag, so its
+	/// function-typed members are boxed pairs read dynamically).
 	fun isFatFieldDot(base: Expression, name: String, memberType: NiceType?): Bool {
 		if dotFieldKind(base, name) != NiceMemberKind.Variable {
 			return false
@@ -4824,47 +4812,7 @@ class GenCxx {
 
 	/// S3b: true if Dot(base, name) is a method (vtable dispatch, never a pair).
 	fun isMethodDot(base: Expression, name: String): Bool {
-		return dotFieldKind(base, name) == ClassTypeField.Method
-	}
-
-	/// S3b: true if the callee is a call through an inline-struct
-	/// function-typed field (`entry.isDirectory()` on an `interface {...}`
-	/// shape). Structs emit SINGLE members, so these print thin-member +
-	/// explicit env instead of pairs (until F10 pair-boxing).
-	fun isStructDotCall(e: Expression): Bool { switch e {
-			case Dot(base, _, _):
-				switch getType(base) {
-					case Struct(_, _):
-						return isFatValueType(getType(e))
-					case _:
-				}
-			case Parenthesis(inner):
-				return isStructDotCall(inner)
-			case _:
-		}
-		return false
-	}
-
-	/// S3b: struct-field call shape — thin member + explicit env first arg
-	/// (`member_(env, args...)`). Env is the sentinel (struct-held closures
-	/// are not pair-tracked until F10).
-	fun printStructDotCall(callee: Expression, args: [Expression], derivedExpects: [Type]?): String {
-		let envExpr = Expression.Ident('hexaSentinelEnv', project.typer.typeAny)
-		var newExpects: [Type]? = null
-		if let oe = derivedExpects {
-			let ne: [Type] = [project.typer.typeAny]
-
-			for t in oe {
-				ne.push(t)
-			}
-			newExpects = ne
-		}
-		let newArgs: [Expression] = [envExpr]
-
-		for a in args {
-			newArgs.push(a)
-		}
-		return printExpression(callee) + printCallArguments(newArgs, newExpects)
+		return dotFieldKind(base, name) == NiceMemberKind.Method
 	}
 
 	/// S3b: effective call kind after the method redirect (unwraps Parenthesis
