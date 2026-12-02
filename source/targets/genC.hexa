@@ -7958,7 +7958,7 @@ class GenCxx {
 				// return 'Null$' + stringifyType(handle, prefixNull)
 				return stringifyType(handle, prefixNull)
 			case ClassInstance(classType, generics):
-				if classType.kind == ClassKind.Interface {
+				if classType.isInterface {
 					return 'Any_*'
 				}
 
@@ -8145,7 +8145,7 @@ class GenCxx {
 
 				return classType.name + '_*'
 			case Class(classType):
-				if classType.kind == ClassKind.Interface {
+				if classType.isInterface {
 					return 'Any_*'
 				}
 
@@ -8316,6 +8316,7 @@ class GenCxx {
 			case Dot(_, _, dataType): return dataType
 			case This(dataType): return dataType
 			case Null: return Type.UnknownNullable({ value: null })
+			case Null: return NiceType.UnknownNullable(null)
 			case UnsafeBitCast(_, to): return to
 			case ImplicitCast(_, _, to): return to
 			case Index(_, _, result): return result
@@ -8415,15 +8416,17 @@ class GenCxx {
 		} }
 
 	/// Any-shaped values that may hold managed payloads (exact `Any`, its
-	/// nullables, erased generics): ARC retains/releases them through the
-	/// `Any_isCounted_` runtime guard, never blind. Mirrors the ARC-pass
+	/// nullables, erased generics): ARC retains/releases them BLINDLY now
+	/// (uniform-`Any` invariant: BSS box caches + widened bool singletons +
+	/// the foreign-pointer compile-error ban made every payload headered —
+	/// the old `Any_isCounted_` tag guard is deleted). Mirrors the ARC-pass
 	/// `isAnyLike` predicate — both must agree.
 	fun isAnyLikeValue(dataType: NiceType?): Bool {
 		if dataType == null {
 			return false
 		}
 
-		if dataType == project.typer.typeAny {
+		if NiceType.isBuiltin(dataType, NiceBuiltin.Any) {
 			return true
 		}
 
@@ -8451,7 +8454,7 @@ class GenCxx {
 			return false
 		}
 
-		if dataType == project.typer.typeAny {
+		if NiceType.isBuiltin(dataType, NiceBuiltin.Any) {
 			return true
 		}
 
@@ -8521,11 +8524,14 @@ class GenCxx {
 			case Class(c):
 				return this.isRcClassPayload(c)
 			case _:
-				return dataType == project.typer.typeAny
+				return NiceType.isBuiltin(dataType, NiceBuiltin.Any)
 		}
 	}
 	/// Class-side gates of `isRcSlotType` (payload of `Class`/`ClassInstance`).
 	fun isRcClassPayload(c: NiceClass): Bool {
+			return false
+		}
+
 		if c.external {
 			return false // `declare`/host objects: word0 is a foreign vtable
 		}
@@ -8598,7 +8604,7 @@ class GenCxx {
 			return this.isRcSlotType(dataType)
 		}
 
-		if dataType == project.typer.typeBool {
+		if NiceType.isBuiltin(dataType, NiceBuiltin.Bool) {
 			return true // converter: `Any_fromBool`
 		}
 
@@ -8961,7 +8967,7 @@ class GenCxx {
 		}
 
 		if lhs == null {
-			if valueType(e) != project.typer.typeString { return false }
+			if (not NiceType.isBuiltin(valueType(e), NiceBuiltin.String)) { return false }
 
 			if cShape(e) != 'String_*' { return false }
 			out.push(e)
@@ -9179,19 +9185,23 @@ class GenCxx {
 	/// F10.1 scalar half: `x is Int` / `is String` / `is Bool` / `is Float` on an
 	/// `Any` payload is a REAL runtime shape test (was "non-null", so every
 	/// scalar probe read true). Predicates live in the emitted `Any_is*_`
-	/// helpers; null when the name isn't a builtin scalar.
+	/// helpers; null when the class isn't a builtin scalar.
 	fun scalarIsPredicate(kind: NiceClass, recv: String): String? {
+			return null
+		}
 		let any = '(Any_*)(' + recv + ')'
+		let b = kind.builtin
 
-		if className == 'String' {
+		if b == NiceBuiltin.String {
 			return 'Any_isString_(' + any + ')'
 		}
 
 		if className == 'Bool' or className == 'Bool8' or className == 'Bool32' {
+		if b == NiceBuiltin.Bool or b == NiceBuiltin.Bool8 or b == NiceBuiltin.Bool32 {
 			return '(' + any + ' == (Any_*)(&_true) || ' + any + ' == (Any_*)(&_false))'
 		}
 
-		if ['Float', 'Float32', 'Number'].includes(className) {
+		if b == NiceBuiltin.Float or b == NiceBuiltin.Float32 or b == NiceBuiltin.Number {
 			return 'Any_isNumber_(' + any + ')'
 		}
 
@@ -9233,11 +9243,11 @@ class GenCxx {
 
 		switch t {
 			case ClassInstance(c, _):
-				if let pred = scalarIsPredicate(c.name, recvS) {
+				if let pred = scalarIsPredicate(c, recvS) {
 					return pred
 				}
 			case Class(c):
-				if let pred = scalarIsPredicate(c.name, recvS) {
+				if let pred = scalarIsPredicate(c, recvS) {
 					return pred
 				}
 			case _:
@@ -9266,12 +9276,12 @@ class GenCxx {
 						kindOk = true
 						let atts = project.mapDecorators.get(kind.parent)
 						isStructOrUnion = Decorator.getDecorator(atts, 'struct') != null or Decorator.getDecorator(atts, 'union') != null
-						isIface = kind.kind == ClassKind.Interface
+						isIface = kind.isInterface
 					case ClassInstance(kind):
 						kindOk = true
 						let atts = project.mapDecorators.get(kind.parent)
 						isStructOrUnion = Decorator.getDecorator(atts, 'struct') != null or Decorator.getDecorator(atts, 'union') != null
-						isIface = kind.kind == ClassKind.Interface
+						isIface = kind.isInterface
 					case _:
 				}
 
@@ -9475,7 +9485,7 @@ class GenCxx {
 			return false
 		}
 
-		if t == project.typer.typeAny {
+		if NiceType.isBuiltin(t, NiceBuiltin.Any) {
 			return true
 		}
 
@@ -9509,6 +9519,14 @@ class GenCxx {
 	/// `Any` box as pairs, everything else prints raw (existing behavior
 	/// for already-correct shapes).
 	fun printContainerElement(declaredT: NiceType, v: Expression): String {
+		let savedInElem = inContainerElem
+		inContainerElem = true
+		let result = printContainerElementInner(declaredT, v)
+		inContainerElem = savedInElem
+		return result
+	}
+
+	fun printContainerElementInner(declaredT: NiceType, v: Expression): String {
 		switch v {
 			case Null(_):
 				// `isRcSlotType`, not the shape: a bare pointer typedef
@@ -9528,7 +9546,13 @@ class GenCxx {
 		if let s = printObjectAs(declaredT, v) {
 			return s
 		}
-		return mintGuardText(v, declaredT, printExpression(v))
+		let elemText = printExpression(v)
+		let readGuarded = this.readSlotGuard(v, declaredT, elemText)
+
+		if readGuarded != elemText {
+			return readGuarded
+		}
+		return mintGuardText(v, declaredT, elemText)
 	}
 
 	/// Rebuild a map literal with DECLARED key/value types (see the
@@ -9648,7 +9672,7 @@ class GenCxx {
 				// object literal IS the construction (structural typing).
 				// Same heap construction as anonymous structs, with field
 				// types from the class declaration (matched by name).
-				if kind.kind == ClassKind.Interface {
+				if kind.isInterface {
 					switch e {
 						case Object(onames, oels):
 							return printInterfaceObject(kind.name, onames, oels)
@@ -9659,7 +9683,7 @@ class GenCxx {
 				// init so `hidden->dyn_*` works on the value (FileInfo/Tab/
 				// Cursor/... records). Missing fields stay zero (HEXA_NEW
 				// zeroes); the vtable/ARC header is always filled.
-				if kind.kind == ClassKind.Class {
+				if (not kind.isInterface and not kind.isTypeAlias) {
 					switch e {
 						case Object(onames, oels):
 							return printClassObject(kind.name, onames, oels)
@@ -9677,7 +9701,7 @@ class GenCxx {
 				// sweep frees live → guard on garbage → negative). Rebuild the
 				// elements with the DECLARED types (interface values mint
 				// headered `Name_*` via `printInterfaceObject`, `rc_=1`).
-				if kind.name == 'Map' {
+				if classIsBuiltin(kind, NiceBuiltin.Map) {
 					if let g = generics {
 						if g.length == 2 {
 							switch e {
@@ -9691,7 +9715,7 @@ class GenCxx {
 					}
 				}
 
-				if kind.name == 'Array' {
+				if classIsBuiltin(kind, NiceBuiltin.Array) {
 					if let g = generics {
 						if g.length == 1 {
 							switch e {
@@ -9713,7 +9737,7 @@ class GenCxx {
 			case Class(kind):
 				// Bare class-as-value type stringifies identically
 				// (`Name_*`) — same interface-literal construction.
-				if kind.kind == ClassKind.Interface {
+				if kind.isInterface {
 					switch e {
 						case Object(onames, oels):
 							return printInterfaceObject(kind.name, onames, oels)
@@ -9721,7 +9745,7 @@ class GenCxx {
 					}
 				}
 
-				if kind.kind == ClassKind.Class {
+				if (not kind.isInterface and not kind.isTypeAlias) {
 					switch e {
 						case Object(onames, oels):
 							return printClassObject(kind.name, onames, oels)
@@ -9786,13 +9810,57 @@ class GenCxx {
 	}
 
 	fun anyConvMints(s: String): Bool {
-		let t = s.trim()
+		var t = s.trim()
+		var hops = 0
 
-		if t.startsWith('Any_boxInt_(') { return true }
+		while hops < 6 and not isBoxMintText(t) {
+			hops++
 
-		if t.startsWith('Any_boxFloat_(') { return true }
+			if t.startsWith('/*') {
+				let endc = t.indexOf('*/')
 
-		if t.startsWith('Any_boxFatPair_(') { return true }
+				if endc < 0 { return false }
+				t = t.substring(endc + 2, t.length).trim()
+			} else if let inner = stripTextWrapper(t) {
+				t = inner.trim()
+			} else {
+				break
+			}
+		}
+		return isBoxMintText(t)
+	}
+
+	fun isBoxMintText(t0: String): Bool {
+		let t = t0.trim()
+
+		return t.startsWith('Any_boxInt_(') or t.startsWith('Any_boxFloat_(') or t.startsWith('Any_boxFatPair_(')
+	}
+
+	fun isDynReadText(t0: String): Bool {
+		var t = t0.trim()
+		var peels = 0
+
+		while peels < 6 {
+			peels = peels + 1
+
+			if t.startsWith('(Any_dynGet_') or t.startsWith('Any_dynGet_(') or t.startsWith('(Any_indexGet_') or t.startsWith('Any_indexGet_(') or t.startsWith('(struct Any_ *) (size_t) ( /*Any*/ (Any_dynGet_') {
+				return true
+			}
+
+			if t.startsWith('(Array_$') or t.startsWith('Array_$') or t.startsWith('(Map_$') or t.startsWith('Map_$') {
+				if t.includes('_$get_(') {
+					return true
+				}
+			}
+
+			if t.startsWith('(') {
+				t = t.substring(1, t.length).trim()
+				continue
+			}
+
+			break
+		}
+
 		return false
 	}
 
@@ -9821,6 +9889,201 @@ class GenCxx {
 		}
 	}
 
+	fun isHeapMintText(text: String): Bool {
+		if text.startsWith('Any_boxFloat_(') or text.startsWith('Any_boxFatPair_(') or text.startsWith('Any_boxFatPairFlag_(') or text.startsWith('Any_boxFatPairOwned_(') {
+			return true
+		}
+
+		if text.startsWith('Any_boxInt_(') {
+			return not this.intBoxArgIsCachedLiteral(text)
+		}
+		return false
+	}
+
+	fun intBoxArgIsCachedLiteral(text: String): Bool {
+		let prefix = 'Any_boxInt_('
+
+		if not text.startsWith(prefix) or not text.endsWith(')') {
+			return false
+		}
+		let inner = text.substring(prefix.length, text.length - 1)
+
+		if not this.isBalancedText(inner) {
+			return false
+		}
+		var arg = inner.trim()
+		var hops = 0
+		var wrapped = true
+
+		while wrapped and hops < 8 {
+			wrapped = false
+			hops = hops + 1
+
+			if arg.startsWith('/*') {
+				let endc = arg.indexOf('*/')
+
+				if endc < 0 {
+					return false
+				}
+				arg = arg.substring(endc + 2, arg.length).trim()
+				wrapped = true
+			} else if let un = this.stripTextWrapper(arg) {
+				arg = un.trim()
+				wrapped = true
+			} else if let sc = this.stripScalarCastPrefix(arg) {
+				arg = sc
+				wrapped = true
+			}
+		}
+
+		var i = 0
+		var neg = false
+
+		if arg.startsWith('-') {
+			neg = true
+			i = 1
+		}
+
+		if i >= arg.length {
+			return false
+		}
+
+		var v = 0
+
+		while i < arg.length {
+			let c = arg.charCodeAt(i) ?? -1
+
+			if c < 48 or c > 57 {
+				return false
+			}
+			v = v * 10 + (c - 48)
+
+				return false
+			}
+			i = i + 1
+		}
+
+		if neg {
+			v = 0 - v
+		}
+		return v >= -65535 and v <= 65535
+	}
+
+	fun stripScalarCastPrefix(t0: String): String? {
+		let t = t0.trim()
+
+		if not t.startsWith('(') {
+			return null
+		}
+		let endc = t.indexOf(')')
+
+		if endc <= 1 {
+			return null
+		}
+		let inner = t.substring(1, endc).trim()
+
+		if inner.length == 0 {
+			return null
+		}
+
+		var i = 0
+
+		while i < inner.length {
+			let c = inner.charCodeAt(i) ?? 0
+			let alnum = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+
+			if not alnum {
+				return null
+			}
+			i = i + 1
+		}
+		return t.substring(endc + 1, t.length).trim()
+	}
+
+	fun isHeapMintTextDeep(s0: String): Bool {
+		var t = s0.trim()
+		var hops = 0
+
+		while hops < 6 and not isHeapMintText(t) {
+			hops++
+
+			if t.startsWith('/*') {
+				let endc = t.indexOf('*/')
+
+				if endc < 0 { return false }
+				t = t.substring(endc + 2, t.length).trim()
+			} else if let inner = stripTextWrapper(t) {
+				t = inner.trim()
+			} else {
+				break
+			}
+		}
+		return isHeapMintText(t)
+	}
+	fun mintGuardAnyText(text: String): String {
+		if noMetaHoist or not isHeapMintTextDeep(text) {
+			return text
+		}
+		let tid = tempId++
+		let tmp = '_$fb' + tid
+		metaBlock.push('Any_* ' + tmp + ' = ' + text)
+		metaBlock.push('HexaDeferCountedDecPtr_ ' + tmp + 'g((void**)&(' + tmp + '))')
+		return tmp
+	}
+
+	fun isBoxProducerText(t0: String): Bool {
+		var t = t0.trim()
+		var hops = 0
+
+		while hops < 6 {
+			hops = hops + 1
+
+			if t.startsWith('Any_add_(') {
+				return true
+			}
+
+			if t.startsWith('/*') {
+				let endc = t.indexOf('*/')
+
+				if endc < 0 {
+					return false
+				}
+				t = t.substring(endc + 2, t.length).trim()
+			} else if let inner = stripTextWrapper(t) {
+				t = inner.trim()
+			} else {
+				break
+			}
+		}
+		return false
+	}
+
+	fun isUnboxTargetShape(to: NiceType): Bool {
+		if NiceType.isBuiltin(to, NiceBuiltin.Bool) or NiceType.isBuiltin(to, NiceBuiltin.Int) or NiceType.isBuiltin(to, NiceBuiltin.Int8) or NiceType.isBuiltin(to, NiceBuiltin.Int16) or NiceType.isBuiltin(to, NiceBuiltin.Int32) or NiceType.isBuiltin(to, NiceBuiltin.UInt8) or NiceType.isBuiltin(to, NiceBuiltin.UInt16) or NiceType.isBuiltin(to, NiceBuiltin.UInt32) or NiceType.isBuiltin(to, NiceBuiltin.Float) or NiceType.isBuiltin(to, NiceBuiltin.Number) or NiceType.isBuiltin(to, NiceBuiltin.Float32) or NiceType.isBuiltin(to, NiceBuiltin.Int64) or NiceType.isBuiltin(to, NiceBuiltin.UInt64) or NiceType.isBuiltin(to, NiceBuiltin.String) {
+			return true
+		}
+		return false
+	}
+
+	fun unboxBorrowGuard(text: String, to: NiceType): String {
+		if noMetaHoist {
+			return text
+		}
+
+		if not this.isUnboxTargetShape(to) {
+			return text
+		}
+
+		if not isHeapMintTextDeep(text) and not this.isBoxProducerText(text) {
+			return text
+		}
+		let tid = tempId++
+		let tmp = '_$ub' + tid
+		metaBlock.push('Any_* ' + tmp + ' = ' + text)
+		metaBlock.push('HexaDeferCountedDecPtr_ ' + tmp + 'g((void**)&(' + tmp + '))')
+		return tmp
+	}
+
 	fun mintGuardText(e: Expression, wantType: NiceType, text: String): String {
 		if noMetaHoist {
 			return text
@@ -9831,7 +10094,9 @@ class GenCxx {
 		}
 
 		if not exprMints(e) {
-			return text
+			if not isHeapMintText(text) {
+				return text
+			}
 		}
 		var ct = stringifyType(wantType)
 		if text.startsWith('(_$fok') {
@@ -9981,6 +10246,7 @@ class GenCxx {
 		if mt == null {
 			return read
 		}
+		return '(' + printTypeConverter(read, project.typeAny, mt) + ')'
 	}
 
 	fun indexReceiver(e: Expression): String {
@@ -10026,6 +10292,64 @@ class GenCxx {
 		}
 	}
 
+	fun ownedCallReceiver(e0: Expression): Bool {
+		if e0 == null {
+			return false
+		}
+		var e = e0
+		var wrapped = true
+
+		while wrapped {
+			wrapped = false
+
+			switch e {
+				case Parenthesis(inner): {
+						e = inner
+						wrapped = true
+					}
+				case UnsafeBitCast(inner, _): {
+						e = inner
+						wrapped = true
+					}
+				case RemoveNullability(inner, _): {
+						e = inner
+						wrapped = true
+					}
+				case _:
+			}
+		}
+
+		switch e {
+			case Call(callee, _, _, _, _):
+				switch callee {
+					case Dot(_, _, _):
+						return false
+					case _:
+				}
+			case _:
+		}
+
+		if isFatValueType(valueType(e)) {
+			return false
+		}
+		return this.exprPublishesShare(e)
+	}
+
+	fun callReceiverGuard(e: Expression, printed: String): String {
+		if noMetaHoist {
+			return printed
+		}
+
+		if not this.ownedCallReceiver(e) and not isHeapMintTextDeep(printed) {
+			return printed
+		}
+		let tid = tempId++
+		let tmp = '_$cr' + tid
+		metaBlock.push('Any_* ' + tmp + ' = (Any_*)(size_t)(' + printed + ')')
+		metaBlock.push('HexaDeferCountedDecPtr_ ' + tmp + 'g((void**)&(' + tmp + '))')
+		return tmp
+	}
+
 	/// F10.2: heap-construct an `AnyObject_*` bag from an object literal into
 	/// an `Any`-shaped slot (see printObjectAs). Values convert to `Any`
 	/// (fat values box as pairs so closures survive dispatch); keys are the
@@ -10044,18 +10368,30 @@ class GenCxx {
 		let tmp = '_$obj' + tid
 		metaBlock.push('Any_* ' + tmp + ' = Any_objectNew_()')
 
-		if not inStaticInit {
+		if not inStaticInit or inContainerElem {
 			metaBlock.push('HexaDeferCountedDecPtr_ _$objg' + tid + '((void**)&(' + tmp + '))')
+			bagGuardsEmitted.push(tmp)
 		}
 		for i in names.length {
 			var vstr = anyBox(els[i])
 			var mints = anyConvMints(vstr)
+			var ownsGuard = false
 
-			if exprMints(els[i]) and isRcSlotType(valueType(els[i])) {
+			for g in bagGuardsEmitted {
+				if g == vstr {
+					ownsGuard = true
+				}
+			}
+
+			if exprMints(els[i]) and isRcSlotType(valueType(els[i])) and not ownsGuard {
 				mints = true
 			}
 
-			if mints and not inStaticInit {
+			if not mints and not ownsGuard and this.isOwnedReadShape(els[i]) {
+				mints = true
+			}
+
+			if mints {
 				let vt = '_$obv' + tid + '_' + i
 				metaBlock.push('Any_* ' + vt + ' = ' + vstr)
 				metaBlock.push('HexaDeferCountedDecPtr_ ' + vt + 'g((void**)&(' + vt + '))')
@@ -10083,10 +10419,28 @@ class GenCxx {
 		return 'hexaRef(' + guardedBagTemps[guardedBagTemps.length - 1] + '); '
 	}
 
+	fun dynReadReceiver(recv: String): String {
+		var r = recv
+
+		if dynResTemp != '' and r.includes(dynResTemp + ' : ') {
+			metaBlock.push('HexaDeferCountedDecPtr_ ' + dynResTemp + 'g((void**)&(' + dynResTemp + '))')
+			dynResTemp = ''
+		} else if isDynReadText(r) {
+			let rt = '_$dr' + (tempId++)
+			metaBlock.push('Any_* ' + rt + ' = ' + r)
+			metaBlock.push('HexaDeferCountedDecPtr_ ' + rt + 'g((void**)&(' + rt + '))')
+			r = rt
+		}
+
+		return r
+	}
+
 	/// F10.2 dynamic member read: `AnyObject` bags read real fields, every
 	/// other shape keeps the legacy `let_` proxy (observably identical).
 	fun anyDynGetStr(recv: String, name: String): String {
-		return 'Any_dynGet_((Any_*)(' + recv + '), ' + printExpression(Expression.String(name)) + ')'
+		let r = dynReadReceiver(recv)
+
+		return 'Any_dynGet_((Any_*)(' + r + '), ' + printExpression(Expression.String(name)) + ')'
 	}
 
 	/// F10.2 dynamic member write: `AnyObject` bags store real fields, every
@@ -10291,7 +10645,7 @@ class GenCxx {
 		}
 		let vt = valueType(val)
 
-		if isDynamic(vt), vt != project.typer.typeAny {
+		if isDynamic(vt), (not NiceType.isBuiltin(vt, NiceBuiltin.Any)) {
 			let want = stringifyType(ftype)
 
 			if want.endsWith('*') {
@@ -10336,10 +10690,10 @@ class GenCxx {
 		// int64 sentinel, e.g. `tc.index`) — convert each branch toward the
 		// DECLARED type (not the If's own box-both `Any` result), else the
 		// outer `forcedCast` truncates a pointer (C4311). Hoistable statement
-		// positions now lower in `reflectPost.tryLowerIntIf` (temp + per-branch
+		// positions now lower in `reflectPost.tryLowerScalarIf` (temp + per-branch
 		// Assigns through the normal path); this arm stays ONLY for non-hoist
 		// inits (fields/globals/defaults) that never reach that lowering.
-		if ofType == project.typer.typeInt {
+		if NiceType.isBuiltin(ofType, NiceBuiltin.Int) {
 			switch v {
 				case If(econd, eif, eelse):
 					var aStr = printExpression(eif)
@@ -10379,14 +10733,18 @@ class GenCxx {
 						return forcedCast(ofType, 'Array_$Any_$new_(0)')
 					}
 					var parts: [String] = []
+					let savedInElem = inContainerElem
+					inContainerElem = true
 
 					for a in el {
 						if isBoxableFat(a) {
 							parts.push(boxFatPair(a))
 						} else {
-							parts.push(printTypeConverter(printExpression(a), valueType(a), project.typer.typeAny))
+							let elemText = printTypeConverter(printExpression(a), valueType(a), project.typeAny)
+							parts.push(this.readSlotGuard(a, project.typeAny, elemText))
 						}
 					}
+					inContainerElem = savedInElem
 					let anyInitTmp = pushContainerBirthGuard('Array_$Any_*', '' + el.length)
 					return forcedCast(ofType, 'Array_$Any_$from_(' + anyInitTmp + ', hexaItems<Any_*>(' + parts.join(', ') + '))')
 				case _:
@@ -10451,12 +10809,12 @@ class GenCxx {
 
 		let vType = valueType(v)
 
-		if vType == project.typer.typeAny, ofType != project.typer.typeAny {
+		if NiceType.isBuiltin(vType, NiceBuiltin.Any), (not NiceType.isBuiltin(ofType, NiceBuiltin.Any)) {
 			// Cast Any to expected type
 			// return printTypeConverter(printExpression(v), vType, ofType)
 		}
 
-		return forcedCast(ofType, printTypeConverter(printExpression(v), vType, ofType))
+		return forcedCast(ofType, convGuarded(printExpression(v), vType, ofType, v))
 		// return printExpression(v)
 	}
 
@@ -10505,38 +10863,38 @@ class GenCxx {
 					case Nullable(of): actualType = of
 				}
 
-				if actualType == project.typer.typeInt {
+				if NiceType.isBuiltin(actualType, NiceBuiltin.Int) {
 					return 'int32_t$null'
 				}
 
 				// `Int32` and `Int` stringify to the same `int32_t$` but are
 				// distinct types — without this arm an `Int32?` null test fell
 				// back to `'nullptr'` and the caller could re-emit C2446
-				if actualType == project.typer.typeInt32 {
+				if NiceType.isBuiltin(actualType, NiceBuiltin.Int32) {
 					return 'int32_t$null'
 				}
 
-				if actualType == project.typer.typeUInt32 {
+				if NiceType.isBuiltin(actualType, NiceBuiltin.UInt32) {
 					return 'uint32_t$null'
 				}
 
-				if actualType == project.typer.typeInt16 {
+				if NiceType.isBuiltin(actualType, NiceBuiltin.Int16) {
 					return 'int16_t$null'
 				}
 
-				if actualType == project.typer.typeUInt16 {
+				if NiceType.isBuiltin(actualType, NiceBuiltin.UInt16) {
 					return 'uint16_t$null'
 				}
 
-				if actualType == project.typer.typeInt8 {
+				if NiceType.isBuiltin(actualType, NiceBuiltin.Int8) {
 					return 'int8_t$null'
 				}
 
-				if actualType == project.typer.typeUInt8 {
+				if NiceType.isBuiltin(actualType, NiceBuiltin.UInt8) {
 					return 'uint8_t$null'
 				}
 
-				if actualType == project.typer.typeBool {
+				if NiceType.isBuiltin(actualType, NiceBuiltin.Bool) {
 					// NOTE `2` is chosen because `1 == 0b1` and `2 == 0b10`
 					// thus bits are different: `2 & 1 == 0` and `2 | 1 == 3`
 					// also it fits nicely into `uint8_t` and `int8_t` without ambiguity
@@ -10672,11 +11030,6 @@ class GenCxx {
 			case True: return 'true_'
 			case False: return 'false_'
 			case Dot(expr, name):
-				// F10: interface receivers first — bag-or-struct by the
-				// first word (JSON.parse / Any-literal bags vs interface
-				// structs), keyed by interned string pointers. Must run
-				// before the fat-callee/vtable arms (those print raw struct
-				// slots that pun a bag's header).
 				if isInterfaceType(valueType(expr)) {
 					return printIfaceField(expr, name, getType(e))
 				}
@@ -10695,7 +11048,7 @@ class GenCxx {
 				if name == 'toZeroOrOne' {
 					let dataType = getType(expr)
 
-					if dataType == project.typer.typeBool {
+					if NiceType.isBuiltin(dataType, NiceBuiltin.Bool) {
 						return printExpression(expr)
 					}
 				}
@@ -10755,10 +11108,8 @@ class GenCxx {
 						if isDynamic(dataType) {
 							// NOTE the receiver value may carry a SUBSTITUTED
 							// pointer type at the C level — the cast keeps the
-							// stub call well-formed for any of them
-							// TODO leaky!!
-							return anyDynGetStr(printExpression(expr), name)
-							return anyDynGetStr(indexReceiver(expr), name)
+							// stub call well-formed for any of them.
+							return anyDynGetMember(this.callReceiverGuard(expr, indexReceiver(expr)), name, e)
 						}
 
 						// NOTE instance members keep their STABLE `name_` C
@@ -10775,7 +11126,7 @@ class GenCxx {
 						let dataType = getType(expr)
 
 						if isDynamic(dataType) {
-							return anyDynGetStr(indexReceiver(expr), name)
+							return anyDynGetMember(this.callReceiverGuard(expr, indexReceiver(expr)), name, e)
 						}
 
 						// NOTE same as above: STABLE `name_` fields, no
@@ -10798,10 +11149,6 @@ class GenCxx {
 
 				if closureBaseName(e) != null {
 					return (closureBaseName(e) as!String) + '_' + printCallArguments(args, expectsOrDerived(exprCallExpects(callExpectsField, e), e))
-				}
-				// S3b: struct-field calls print thin-member + explicit env.
-				if isStructDotCall(e) {
-					return printStructDotCall(e, args, exprCallExpects(callExpectsField, e))
 				}
 				// S3b: method Dots typed as non-virtual still dispatch via the
 				// vtable (the typer only marks some sites VirtualMethod).
@@ -10851,6 +11198,11 @@ class GenCxx {
 								let exprType = getType(expr)
 								let typeString = stringifyType(exprType)
 								let kind = typeString + ' _$\(temp) = ' + printExpression(expr)
+								var kindGuard = ''
+
+								if not noMetaHoist, typeString.endsWith('*'), ifaceReceiverOwned(expr) {
+									kindGuard = 'HexaDeferCountedDecPtr_ _$rt' + temp + 'g((void**)&(_$' + temp + '))'
+								}
 
 								if name == 'offsetItems' or name == 'offsetItemsBack' {
 									switch exprType {
@@ -10900,6 +11252,9 @@ class GenCxx {
 									mb.push(b)
 								}
 								mb.push(kind)
+
+									mb.push(kindGuard)
+								}
 								// mb.push('/*result*/auto _$\(temp1) = ' + result)
 								metaBlock = mb
 								// return '_$\(temp1)'//result
@@ -11032,17 +11387,9 @@ class GenCxx {
 				switch arrayType {
 					case ClassInstance(_, generic):
 						let elType: String = stringifyType(generic[0])
-						// Struct-typed elements: real construction (see printObjectAs).
 						let elStrs: [String] = []
 
 						for a in el {
-							if let s = printObjectAs(generic[0], a) { elStrs.push(s) }
-							// F10.3: fat elements into `Any` slots box pairs.
-							// Narrowed to `isBoxableFat` (see #5): composites have
-							// no addressable halves — boxing them emitted null
-							// pairs, worse than the legacy drop.
-							else if isBoxableFat(a), stringifyType(generic[0]) == 'Any_*' { elStrs.push(boxFatPair(a)) }
-							else { elStrs.push(printExpression(a)) }
 							elStrs.push(printContainerElement(generic[0], a))
 						}
 						let items = elStrs.join(', ')
@@ -11059,13 +11406,18 @@ class GenCxx {
 				}
 
 				let anyStrs: [String] = []
+				let savedInElem = inContainerElem
+				inContainerElem = true
 
 				for a in el {
 					switch a {
 						case Null(_): anyStrs.push('(struct Any_ *)(size_t)(&HexaNone_)')
-						case _: anyStrs.push(printExpression(a))
+						case _:
+							let elemText = printExpression(a)
+							anyStrs.push(this.readSlotGuard(a, this.project.typeAny, elemText))
 					}
 				}
+				inContainerElem = savedInElem
 				let anyItems = anyStrs.join(', ')
 				let anyTmp = pushContainerBirthGuard(typeName, '' + el.length)
 
@@ -11213,11 +11565,12 @@ class GenCxx {
 						return '((' + pa + ') == (' + pb + ') && (' + ea + ') == (' + eb + '))'
 					}
 					// TODO commutative
-					if let aType = getType(a), aType == project.typer.typeNullUInt64 {
+					if let aType = getType(a), NiceType.isNullableOf(aType, NiceBuiltin.UInt64) {
 						return (op == Token.Unequal? '!' : '') + 'equalNull$UInt64(' + printExpression(a) + ', ' + printTypeConverter(printExpression(b), getType(b), aType) + ')'
 					}
 
 					if let aType = getType(a), aType == project.typer.typeNullFloat32 {
+					if let aType = getType(a), NiceType.isNullableOf(aType, NiceBuiltin.Float32) {
 						return (op == Token.Unequal? '!' : '') + 'equalNull$Float32(' + printExpression(a) + ', ' + printTypeConverter(printExpression(b), getType(b), aType) + ')'
 					}
 
@@ -11319,8 +11672,8 @@ class GenCxx {
 						}
 
 						if aName == 'Any_*' or bName == 'Any_*' {
-							let ba = boxedA ?? printToAnyConverter(printExpression(a), binopFromType(a))
-							let bb = boxedB ?? printToAnyConverter(printExpression(b), binopFromType(b))
+							let ba = mintGuardAnyText(boxedA ?? printToAnyConverter(printExpression(a), binopFromType(a)))
+							let bb = mintGuardAnyText(boxedB ?? printToAnyConverter(printExpression(b), binopFromType(b)))
 							let eqCall = 'Any_equals_(' + ba + ', ' + bb + ')'
 							return op2 == '!=' ? '(!' + eqCall + ')' : eqCall
 						}
@@ -11353,7 +11706,7 @@ class GenCxx {
 					}
 
 					if cShape(a) == 'String_*' {
-						return 'String_$combine_(' + printExpression(a) + ', ' + printTypeConverter(printExpression(b), valueType(b), project.typer.typeString) + ')'
+						return 'String_$combine_(' + printExpression(a) + ', ' + printTypeConverter(printExpression(b), valueType(b), project.typeString) + ')'
 					}
 
 					if cShape(b) == 'String_*' {
@@ -11364,7 +11717,7 @@ class GenCxx {
 						let addSide = stringifyType(getType(e))
 
 						if addSide == 'Any_*' {
-							return 'Any_add_((Any_*)(size_t)(' + printExpression(a) + '), (Any_*)(size_t)(' + printExpression(b) + '))'
+							return 'Any_add_(' + mintGuardAnyText('(Any_*)(size_t)(' + printExpression(a) + ')') + ', ' + mintGuardAnyText('(Any_*)(size_t)(' + printExpression(b) + ')') + ')'
 						}
 
 						if addSide == 'String_*' {
@@ -11516,8 +11869,8 @@ class GenCxx {
 					// `x == null` keeps the plain pointer check (it was already
 					// correct and it is what guards use everywhere).
 					if not anyNull, (aSide == 'Any_*' or bSide == 'Any_*') {
-						let eqA = aSide == 'Any_*' ? '(struct Any_ *)(size_t)(' + printExpression(a) + ')' : printToAnyConverter(printExpression(a), valueType(a))
-						let eqB = bSide == 'Any_*' ? '(struct Any_ *)(size_t)(' + printExpression(b) + ')' : printToAnyConverter(printExpression(b), valueType(b))
+						let eqA = aSide == 'Any_*' ? '(struct Any_ *)(size_t)(' + printExpression(a) + ')' : mintGuardAnyText(printToAnyConverter(printExpression(a), valueType(a)))
+						let eqB = bSide == 'Any_*' ? '(struct Any_ *)(size_t)(' + printExpression(b) + ')' : mintGuardAnyText(printToAnyConverter(printExpression(b), valueType(b)))
 						let eqCall = 'Any_equals_(' + eqA + ', ' + eqB + ')'
 						return op == Token.Equal ? eqCall : '(!' + eqCall + ')'
 					}
@@ -11584,10 +11937,6 @@ class GenCxx {
 			case Index(expr, index):
 				let exprType = getType(expr)
 
-				// `Any` (or untyped) receivers index via `Any_indexGet_` —
-				// Any key with runtime type-check (String fast-path, Int →
-				// index_get, else to-string). String-static keys take the
-				// direct `Any_dynGet` fast-path (no helper, no boxing).
 				// `Any` (or untyped) receivers index through the single runtime
 				// `Any_indexGet_` dispatcher (F10): bags field-dispatch on the
 				// string form of the key, reflect shapes split Int keys to
@@ -11596,10 +11945,10 @@ class GenCxx {
 				if isDynamic(exprType) {
 					let idxT = getType(index)
 					var isStrKey = false
-					if idxT == project.typer.typeString {
+					if NiceType.isBuiltin(idxT, NiceBuiltin.String) {
 						isStrKey = true
 					} else {
-						if Type.unwrapNullable(idxT) == project.typer.typeString {
+						if NiceType.isBuiltin(NiceType.unwrapNullable(idxT), NiceBuiltin.String) {
 							isStrKey = true
 						}
 					}
@@ -11635,7 +11984,7 @@ class GenCxx {
 					// `Any_boxInt_`, `Float` -> `Any_boxFloat_`, `String_*` ->
 					// direct cast, `Any` -> `size_t` bridge. A raw
 					// `(Any_*)(int32)` is C4312 (and truncates on 64-bit).
-					return 'Any_indexGet_((Any_*)(' + printExpression(expr) + '), ' + printToAnyConverter(printExpression(index), idxT) + ')'
+					return 'Any_indexGet_((Any_*)(' + dynReadReceiver(this.callReceiverGuard(expr, printExpression(expr))) + '), ' + printToAnyConverter(printExpression(index), idxT) + ')'
 				}
 
 				switch NiceType.unwrapNullable(exprType) {
@@ -11756,6 +12105,16 @@ class GenCxx {
 						} catch e2: Any {
 							boxB = printExpression(eelse)
 						}
+						if not noMetaHoist and (isHeapMintTextDeep(boxA) or isHeapMintTextDeep(boxB)) {
+							let t = tempId++
+							let tmp = '_$tcn' + t
+							let own = '_$tcx' + t
+							metaBlock.push('Any_* ' + tmp + ' = nullptr')
+							metaBlock.push('Any_* ' + own + ' = nullptr')
+							metaBlock.push('HexaDeferCountedDecPtr_ ' + own + 'g((void**)&(' + own + '))')
+							metaBlock.push('if (' + printExpression(econd) + ') (' + own + ' = ' + boxA + ', ' + tmp + ' = ' + own + '); else (' + own + ' = ' + boxB + ', ' + tmp + ' = ' + own + ')')
+							return tmp
+						}
 						return '(' + printExpression(econd) + ')?(' + boxA + '):(' + boxB + ')'
 					}
 
@@ -11817,11 +12176,6 @@ class GenCxx {
 				let valStrs: [String] = []
 
 				for el in values {
-					if let s = printObjectAs(valueType, el) { valStrs.push(s) }
-					// F10.3: fat values into `Any` slots box pairs (leaf
-					// shapes only — composites have no addressable pair).
-					else if isBoxableFat(el), stringifyType(valueType) == 'Any_*' { valStrs.push(boxFatPair(el)) }
-					else { valStrs.push(printExpression(el)) }
 					valStrs.push(printContainerElement(valueType, el))
 				}
 				let valueItems = valStrs.join(', ')
@@ -11956,7 +12310,7 @@ class GenCxx {
 				// case Null: return '(/*UnsafeBitCast*/(Unknown_ *)0)'
 				// // TODO maybe use `0` value? or static_cast?
 				// }
-				return printTypeConverter(printExpression(e), getType(e), to)
+				return this.convGuarded(printExpression(e), getType(e), to, e)
 				// return 'reinterpret_cast<' + stringifyType(to) + '>(' + printExpression(e) + '))'
 				// return '(*reinterpret_cast<' + stringifyType(to) + ' *>(&' + printExpression(e) + '))'
 
@@ -11996,24 +12350,24 @@ class GenCxx {
 					}
 
 					if let t = promiseT {
-						if t == project.typer.typeVoid {
+						if NiceType.isBuiltin(t, NiceBuiltin.Void) {
 							return '(co_await (*' + printExpression(e) + '), (void)0)'
 						}
 						let base = '(co_await (*' + printExpression(e) + '))'
 
-						if t == project.typer.typeInt {
+						if NiceType.isBuiltin(t, NiceBuiltin.Int) {
 							return 'Any_unboxInt_(' + base + ')'
 						}
 
-						if t == project.typer.typeFloat or t == project.typer.typeNumber {
+						if NiceType.isBuiltin(t, NiceBuiltin.Float) or NiceType.isBuiltin(t, NiceBuiltin.Number) {
 							return 'Any_unboxFloat_(' + base + ')'
 						}
 
-						if t == project.typer.typeInt64 or t == project.typer.typeUInt64 {
+						if NiceType.isBuiltin(t, NiceBuiltin.Int64) or NiceType.isBuiltin(t, NiceBuiltin.UInt64) {
 							return 'Any_unboxInt64_(' + base + ')'
 						}
 
-						if t == project.typer.typeBool {
+						if NiceType.isBuiltin(t, NiceBuiltin.Bool) {
 							return 'Any_toBool_(' + base + ')'
 						}
 						return '((' + stringifyType(t) + ')(size_t)(' + base + '))'
@@ -12056,6 +12410,7 @@ class GenCxx {
 							// reinterpreting the promise object (which jumps
 							// into garbage via vtable mismatch, M3 boot).
 							if generic[0] != project.typer.typeVoid {
+							if (not NiceType.isBuiltin(generic[0], NiceBuiltin.Void)) {
 								awaited = generic[0]
 								settled = true
 							}
@@ -12068,19 +12423,20 @@ class GenCxx {
 					// Scalar Ts unbox through the conversion helpers
 					// (null-safe: unsettled promises read defaults
 					// instead of crashing).
-					if awaited == project.typer.typeInt {
+					if NiceType.isBuiltin(awaited, NiceBuiltin.Int) {
 						return 'Any_unboxInt_(' + base + ')'
 					}
 
-					if awaited == project.typer.typeFloat or awaited == project.typer.typeNumber {
+					if NiceType.isBuiltin(awaited, NiceBuiltin.Float) or NiceType.isBuiltin(awaited, NiceBuiltin.Number) {
 						return 'Any_unboxFloat_(' + base + ')'
 					}
 
-					if awaited == project.typer.typeInt64 or awaited == project.typer.typeUInt64 {
+					if NiceType.isBuiltin(awaited, NiceBuiltin.Int64) or NiceType.isBuiltin(awaited, NiceBuiltin.UInt64) {
 						return 'Any_unboxInt64_(' + base + ')'
 					}
 
 					if awaited == project.typer.typeBool {
+					if NiceType.isBuiltin(awaited, NiceBuiltin.Bool) {
 						return 'Any_toBool_(' + base + ')'
 					}
 					return '((' + stringifyType(awaited) + ')(size_t)(' + base + '))'
