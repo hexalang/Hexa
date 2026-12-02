@@ -295,6 +295,56 @@ class ArcInserter {
 		return this.needsRefRetain(this.hoistTypeOf(e))
 	}
 
+	fun isDynamicAnyIndexRead(e: Expression): Bool {
+			return false
+		}
+
+		switch e {
+			case Index(base, idx, _):
+				let it = this.niceTypeOf(idx) ?? this.getType(idx)
+
+				if not this.isDynamicIndexOfKeyType(it) {
+					return false
+				}
+
+				let bt = this.niceTypeOf(base) ?? this.getType(base)
+
+					return true
+				}
+				return this.isAnyPrintedShape(bt)
+			case Parenthesis(inner):
+				return this.isDynamicAnyIndexRead(inner)
+			case _:
+				return false
+		}
+	}
+
+	fun isDynamicIndexOfKeyType(it: NiceType?): Bool {
+			return true
+		}
+
+		if this.isStringType(it) {
+			return true
+		}
+
+		let raw = NiceType.unwrapNullable(it)
+
+		if this.isStringType(raw) {
+			return true
+		}
+
+		if this.isIntKeyType(raw) {
+			return true
+		}
+		return this.isAnyPrintedShape(raw) or this.isAnyPrintedShape(it)
+	}
+
+	fun isIntKeyType(t: NiceType?): Bool {
+			return false
+		}
+		return NiceType.isBuiltin(t, NiceBuiltin.Int)
+	}
+
 	fun isCallShape(e: Expression): Bool {
 		if e == null {
 			return false
@@ -315,7 +365,12 @@ class ArcInserter {
 		switch e {
 			case Dot(base, _, _):
 				let bt = this.niceTypeOf(base) ?? this.getType(base)
+
+					return true
+				}
 				return this.isAnyPrintedShape(bt)
+			case Index(_, _, _):
+				return this.isDynamicAnyIndexRead(e)
 			case Parenthesis(inner):
 				return this.isHoistableDynamicRead(inner)
 			case _:
@@ -370,7 +425,7 @@ class ArcInserter {
 
 		switch e {
 			case Dot(base, name, t):
-				let nb = this.hoistRec(base, out, true, true)
+				let nb = this.ownBorrowedElvis(this.hoistRec(base, out, true, true), out)
 
 				if this.isHoistableShare(nb) and not this.isManagedDynamicRead(nb) and not this.isAnyTypedDynamicRead(nb) {
 					let nt = this.hoistTypeOf(nb)
@@ -386,19 +441,65 @@ class ArcInserter {
 				var k = 0
 
 				while k < args.length {
-					na.push(this.hoistValue(this.hoistRec(args[k], out, true, true), out))
+					na.push(this.hoistValue(this.ownBorrowedElvis(this.hoistRec(args[k], out, true, true), out), out))
 					k++
 				}
 				return Expression.Call(nf, na, t, kind, expects)
 			case Binop(a, op, b, t):
-				let na = this.hoistValue(this.hoistRec(a, out, true, true), out)
-
 				if op == Token.LogicalAnd or op == Token.LogicalOr {
+				let na = this.hoistValue(this.ownBorrowedElvis(this.hoistRec(a, out, true, true), out), out)
+				if op == Token.LogicalAnd or op == Token.LogicalOr or op == Token.KAnd or op == Token.KOr {
 					return Expression.Binop(na, op, b, t)
 				}
-				return Expression.Binop(na, op, this.hoistValue(this.hoistRec(b, out, true, true), out), t)
+
+				return Expression.Binop(na, op, this.hoistValue(this.ownBorrowedElvis(this.hoistRec(b, out, true, true), out), out), t)
+			case StringConcatenation(a, b):
+				let sca = this.hoistValue(this.ownBorrowedElvis(this.hoistRec(a, out, true, true), out), out)
+				let scb = this.hoistValue(this.ownBorrowedElvis(this.hoistRec(b, out, true, true), out), out)
+				return Expression.StringConcatenation(sca, scb)
+			case Array(values, arrayType):
+				var nvs: [Expression] = []
+				var vi = 0
+
+				while vi < values.length {
+					nvs.push(this.ownBorrowedElvis(this.hoistRec(values[vi], out, true, true), out))
+					vi++
+				}
+				return Expression.Array(nvs, arrayType)
+			case Object(names, el, types):
+				var nfields: [Expression] = []
+				var fi = 0
+
+				while fi < el.length {
+					nfields.push(this.ownBorrowedElvis(this.hoistRec(el[fi], out, true, true), out))
+					fi++
+				}
+				return Expression.Object(names, nfields, types)
+			case Map(keys, values, keyType, valueType, mapType):
+				var nkeys: [Expression] = []
+				var kj = 0
+
+				while kj < keys.length {
+					nkeys.push(this.ownBorrowedElvis(this.hoistRec(keys[kj], out, true, true), out))
+					kj++
+				}
+
+				var nvals: [Expression] = []
+				var vj = 0
+
+				while vj < values.length {
+					nvals.push(this.ownBorrowedElvis(this.hoistRec(values[vj], out, true, true), out))
+					vj++
+				}
+				return Expression.Map(nkeys, nvals, keyType, valueType, mapType)
 			case Index(base, index, t):
-				return Expression.Index(this.hoistValue(this.hoistRec(base, out, true, true), out), this.hoistValue(this.hoistRec(index, out, true, true), out), t)
+				let nb = this.hoistValue(this.ownBorrowedElvis(this.hoistRec(base, out, true, true), out), out)
+				let ni = this.hoistValue(this.ownBorrowedElvis(this.hoistRec(index, out, true, true), out), out)
+
+				if this.isDynamicAnyIndexRead(e) {
+					return this.hoistReadTail(Expression.Index(nb, ni, t), out, allowRoot)
+				}
+				return Expression.Index(nb, ni, t)
 			case Parenthesis(inner):
 				return Expression.Parenthesis(this.hoistRec(inner, out, true, allowRoot))
 			case UnsafeBitCast(inner, to):
@@ -419,6 +520,28 @@ class ArcInserter {
 					return e
 				}
 				return Expression.If(this.hoistCondition(cond, out), a, b, t)
+			case Elvis(a, b):
+				if this.isOwnedBorrowedRead(e) {
+					return e
+				}
+				return Expression.Elvis(this.hoistValue(this.hoistRec(a as!Expression, out, leftmost, true), out), b)
+			case _:
+				return e
+		}
+	}
+
+	fun ownBorrowedElvis(e: Expression, out: [Statement]): Expression {
+		if e == null {
+			return e
+		}
+
+		switch e {
+			case Elvis(a, b):
+				let na = this.hoistValue(this.ownBorrowedElvis(this.hoistRec(a as!Expression, out, true, true), out), out)
+				let nb = this.ownBorrowedElvis(b as!Expression, out)
+				return Expression.Elvis(na, nb)
+			case Parenthesis(inner):
+				return Expression.Parenthesis(this.ownBorrowedElvis(inner, out))
 			case _:
 				return e
 		}
@@ -493,13 +616,21 @@ class ArcInserter {
 				out.push(Statement.Var(tmp, Expression.Dot(b, n, this.niceProject.typeAny), this.niceProject.typeAny, true))
 				arcReadHoists++
 				return Expression.Ident(tmp, this.niceProject.typeAny)
+			case Index(b, idx, _):
+				if not this.isDynamicAnyIndexRead(nd) {
+					return nd
+				}
+
+				let itmp = this.unique('temp_read')
+				out.push(Statement.Var(itmp, Expression.Index(b, idx, this.niceProject.typeAny), this.niceProject.typeAny, true))
+				return Expression.Ident(itmp, this.niceProject.typeAny)
 			case _:
 				return nd
 		}
 	}
 
 	fun hoistCondition(cond: Expression, out: [Statement]): Expression {
-		let nc = this.hoistRec(cond, out, true, true)
+		let nc = this.ownBorrowedElvis(this.hoistRec(cond, out, true, true), out)
 
 		if this.isHoistableShare(nc) {
 			let nt = this.hoistTypeOf(nc)
@@ -516,6 +647,10 @@ class ArcInserter {
 			return false
 		}
 
+		if let t = this.truthinessCastArg(e) {
+			return this.needsCondLowering(t)
+		}
+
 		switch e {
 			case Parenthesis(inner): return this.needsCondLowering(inner)
 			case Binop(a, op, b, _):
@@ -528,6 +663,20 @@ class ArcInserter {
 			case _:
 				return false
 		}
+	}
+
+	fun truthinessCastArg(e: Expression): Expression? {
+		switch e {
+			case Call(callee, args, _, _, _):
+				switch callee {
+					case Ident(name, _):
+							return args[0]
+						}
+					case _:
+				}
+			case _:
+		}
+		return null
 	}
 
 	fun subtreeHasOwnedRead(e: Expression): Bool {
@@ -567,6 +716,11 @@ class ArcInserter {
 	}
 
 	fun emitCondAssign(e: Expression, tname: String, out: [Statement]) {
+		if let t = this.truthinessCastArg(e) {
+			this.emitCondAssign(t, tname, out)
+			return
+		}
+
 		switch e {
 			case Parenthesis(inner):
 				this.emitCondAssign(inner, tname, out)
@@ -591,7 +745,7 @@ class ArcInserter {
 		}
 
 		var atomHoists: [Statement] = []
-		let v = this.hoistValue(this.hoistRec(e, atomHoists, true, true), atomHoists)
+		let v = this.hoistValue(this.ownBorrowedElvis(this.hoistRec(e, atomHoists, true, true), atomHoists), atomHoists)
 
 		for h in atomHoists { out.push(h) }
 		out.push(Statement.Assign(Expression.Ident(tname, this.niceProject.typeBool), v, null))
@@ -603,6 +757,13 @@ class ArcInserter {
 		this.emitCondAssign(cond, tname, out)
 		arcCondLowered++
 		return Expression.Ident(tname, this.niceProject.typeBool)
+	}
+
+	fun lowerCondValue(e: Expression, out: [Statement]): Expression {
+		if e == null or not this.needsCondLowering(e) {
+			return e
+		}
+		return this.lowerCondToStatements(e, out)
 	}
 
 	fun lowerIfBinding(s: Statement): [Statement]? {
@@ -670,11 +831,21 @@ class ArcInserter {
 		switch s {
 			case Var(name, expr, t, isConst):
 				if expr != null {
+					let lc = this.lowerCondValue(expr, out)
+
+					if lc != expr {
+						return Statement.Var(name, lc, t, isConst)
+					}
 					return Statement.Var(name, this.hoistRec(expr, out, true, not this.ownsValueSlot(t, expr)), t, isConst)
 				}
 				return s
 			case Return(expr):
 				if expr != null {
+					let lcr = this.lowerCondValue(expr, out)
+
+					if lcr != expr {
+						return Statement.Return(lcr)
+					}
 					return Statement.Return(this.hoistRec(expr, out, true, not this.ownsValueSlot(null, expr)))
 				}
 				return s
@@ -688,7 +859,7 @@ class ArcInserter {
 				var ai = 0
 
 				while ai < args.length {
-					nargs.push(this.hoistRec(args[ai], out, true, true))
+					nargs.push(this.ownBorrowedElvis(this.hoistRec(args[ai], out, true, true), out))
 					ai++
 				}
 				return Statement.Call(this.hoistRec(func, out, true, false), nargs, expects, kind)
@@ -1086,10 +1257,11 @@ class ArcInserter {
 										arcWeakLocals++
 									} else if this.needsRefRetain(slotType) { // Handle reassign for ARC var
 										let temp_name = this.unique('temp_old')
-										let temp = Expression.Ident(temp_name, left_dataType)
-										els.spliceAndInsert(i, 0, Statement.Const(temp_name, left, left_dataType)) // Save old
-										if this.isFreshOwned(right) {
 											els.spliceAndInsert(i + 2, 0, Statement.DeferRefDec([temp])) // Transfer +1, release old only
+										let temp = Expression.Ident(temp_name, slotType)
+										els.spliceAndInsert(i, 0, Statement.Var(temp_name, left, slotType, true)) // Save old
+										if this.isOwnedReadOrFresh(right) {
+											els.spliceAndInsert(i + 2, 0, Statement.DeferRefDec(this.slot(temp))) // Transfer +1, release old only
 											i += 2 // Skip inserted
 										} else {
 											els.spliceAndInsert(i + 2, 0, Statement.RefInc([left])) // Inc new after assign (i+1 is assign)
@@ -1117,15 +1289,9 @@ class ArcInserter {
 										// take their transient shares). See `isWeakDot`.
 										arcWeakStores++
 									} else if this.isDynamicFieldStore(left) {
-										let dynReadTy = this.guardTypeOf(this.dynStoreValueType(right), right)
-
-										if this.isOwnedBorrowedRead(right) and dynReadTy != null and this.needsRefRetain(dynReadTy) and not this.isStringType(dynReadTy) {
 											let temp_name = this.unique('temp_dyn')
-											let temp = Expression.Ident(temp_name, dynReadTy)
-											els.spliceAndInsert(i, 0, Statement.Var(temp_name, right, dynReadTy, true)) // Eval value once
-											els[i + 1] = Statement.Assign(left, temp, null)
-											els.spliceAndInsert(i + 2, 0, Statement.DeferRefDec(this.slot(temp))) // The read's share
-											i += 2 // Skip inserted
+										if this.spillDynStoreValue(els, i, right) > 0 {
+											i += 2 // Skip Const + guard
 										} else {
 											this.logDotSkip('dyn', left, fieldType)
 										}
@@ -1181,7 +1347,11 @@ class ArcInserter {
 									// retain. Dynamic shapes and impure subscripts stay out.
 									arcIndexAssignsSeen++
 
-									if this.isPureTargetRead(base) and this.isPureIndex(idx) {
+									if this.isDynamicIndexStore(left) {
+										if this.spillDynStoreValue(els, i, right) > 0 {
+											i += 2
+										}
+									} else if this.isPureTargetRead(base) and this.isPureIndex(idx) {
 										if this.isArrayOrMap(base) {
 											let slotT = this.elementTypeOf(base) ?? this.niceTypeOf(right) ?? this.getType(right)
 
@@ -1693,6 +1863,8 @@ class ArcInserter {
 				return this.isPureTargetRead(base)
 			case Parenthesis(inner):
 				return this.isPureTargetRead(inner)
+				return this.isPureTargetRead(inner)
+				return this.isPureTargetRead(inner)
 			case _:
 				return false
 		}
@@ -1732,6 +1904,60 @@ class ArcInserter {
 			case _:
 				return false
 		}
+	}
+
+	fun isDynamicIndexStore(left: Expression): Bool {
+		switch left {
+			case Index(base, idx, _):
+				let it = this.niceTypeOf(idx) ?? this.getType(idx)
+
+				if not this.isStringType(it) {
+					return false
+				}
+
+				let bt = this.niceTypeOf(base) ?? this.getType(base)
+
+				return this.isAnyPrintedShape(bt)
+			case _:
+				return false
+		}
+	}
+
+	fun isDynReadValue(e: Expression): Bool {
+		switch e {
+			case Dot(base, _, _):
+				return this.isAnyPrintedShape(this.niceTypeOf(base) ?? this.getType(base))
+			case Index(base, _, _):
+				return this.isAnyPrintedShape(this.niceTypeOf(base) ?? this.getType(base))
+			case Parenthesis(inner):
+				return this.isDynReadValue(inner)
+			case ImplicitCast(inner, _, _):
+				return this.isDynReadValue(inner)
+			case RemoveNullability(inner, _):
+				return this.isDynReadValue(inner)
+			case UnsafeBitCast(inner, _):
+				return this.isDynReadValue(inner)
+			case _:
+				return false
+		}
+	}
+
+	fun spillDynStoreValue(els: [Statement], i: Int, right: Expression): Int {
+		let dynReadTy = this.guardTypeOf(this.dynStoreValueType(right), right)
+
+		if not (this.isOwnedBorrowedRead(right) or this.isDynReadValue(right)) or dynReadTy == null or not this.needsRefRetain(dynReadTy) or this.isStringType(dynReadTy) {
+			return 0
+		}
+
+		let temp_name = this.unique('temp_dyn')
+		let temp = Expression.Ident(temp_name, dynReadTy)
+		els.spliceAndInsert(i, 0, Statement.Var(temp_name, right, dynReadTy, true)) // Eval value once
+		switch els[i + 1] {
+			case Assign(target, _, _): els[i + 1] = Statement.Assign(target, temp, null)
+			case _:
+		}
+		els.spliceAndInsert(i + 2, 0, Statement.DeferRefDec(this.slot(temp))) // The read's share
+		return 2
 	}
 
 	/// Weak-link Dot stores (`@weak` instance fields, e.g. the intern-bucket
@@ -2044,8 +2270,33 @@ class ArcInserter {
 					return false
 				}
 				return this.isOwnedReadOrFresh(then) and this.isOwnedReadOrFresh(else_ as!Expression)
+				return this.isShareOwnedOrNeutral(then) and this.isShareOwnedOrNeutral(else_ as!Expression)
 			case _:
 				return false
+		}
+	}
+
+	fun isShareOwnedOrNeutral(e: Expression): Bool {
+		if this.isOwnedReadOrFresh(e) {
+			return true
+		}
+		return this.isShareNeutralArm(e)
+	}
+
+	fun isShareNeutralArm(e: Expression): Bool {
+		if e == null {
+			return false
+		}
+
+		switch e {
+			case Null(_): return true
+			case Int(_): return true
+			case Float(_): return true
+			case True | False: return true
+			case Parenthesis(inner): return this.isShareNeutralArm(inner)
+			case ImplicitCast(inner, _, _): return this.isShareNeutralArm(inner)
+			case UnsafeBitCast(inner, _): return this.isShareNeutralArm(inner)
+			case _: return false
 		}
 	}
 
@@ -2189,6 +2440,10 @@ class ArcInserter {
 	fun isOwnedBorrowedRead(e: Expression): Bool {
 		switch e {
 			case Index(base, _, _):
+				if this.isDynamicAnyIndexRead(e) {
+					return true
+				}
+
 				let bt = this.niceTypeOf(base) ?? this.getType(base)
 
 				if bt == null {
@@ -2447,7 +2702,7 @@ class ArcInserter {
 		els.spliceAndInsert(i + 1, 0, Statement.Var(tempOld, left, slotT, true)) // Read old slot
 		els[i + 2] = Statement.Assign(left, nt, null) // Store the temp (no second rhs eval)
 
-		if this.isFreshOwned(right) {
+		if this.isFreshOwned(right) or this.isOwnedBorrowedRead(right) {
 			els.spliceAndInsert(i + 3, 0, Statement.DeferRefDec(this.slot(ot))) // Transfer +1, release old only
 
 			if barrier {
