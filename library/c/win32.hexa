@@ -374,3 +374,547 @@ let fileCurrentMoveMethod UInt32 = 1u32
 // in a Hexa declare), so it goes through a tiny host shim like the other
 // awkward signatures (see hexa* shims above).
 @rename('hexaSetFilePointer') declare fun setFilePointerExWin(handle: HANDLE, distance: Int64, outOld: ArrayPointer<UInt8>, method: DWORD): Int32
+// Fixed-shape CreateFileW shorthands (whole-file read/write/append for the fs
+// layer + NUL stdio handles for child processes). Handle travels as UInt64
+// bits (INVALID_HANDLE_VALUE preserved) so callers keep their winHandleFailed
+// checks after an `as!HANDLE` cast — same contract the host shims had.
+fun hexaCreateFileRead(path: ConstArrayPointer<ClangWideChar>): UInt64 {
+	let h = createFileWin(path, genericRead, fileShareRead + fileShareWrite + fileShareDelete, null, openExisting, fileAttributeNormal, null)
+
+	return h as!UInt64
+}
+fun hexaCreateFileWrite(path: ConstArrayPointer<ClangWideChar>): UInt64 {
+	let h = createFileWin(path, genericWrite, fileShareRead, null, createAlways, fileAttributeNormal, null)
+
+	return h as!UInt64
+}
+fun hexaCreateFileAppend(path: ConstArrayPointer<ClangWideChar>): UInt64 {
+	let h = createFileWin(path, fileAppendData, fileShareRead, null, openAlways, fileAttributeNormal, null)
+
+	return h as!UInt64
+}
+// Directory iteration: WIN32_FIND_DATAW crosses as a 592-byte raw blob
+// (dwFileAttributes @0, cFileName @44 — 260 WCHARs), read with readU16LE/
+// readU32LE at the call site (fs.hexa readdir), same blob pattern as the
+// timezone/addrinfo buffers above.
+@dllImport('FindFirstFileW') declare fun findFirstFileW(pattern: ConstArrayPointer<ClangWideChar>, data: ArrayPointer<UInt8>): HANDLE
+@dllImport('FindNextFileW') declare fun findNextFileW(handle: HANDLE, data: ArrayPointer<UInt8>): Int32
+@dllImport('FindClose') declare fun findClose(handle: HANDLE): Int32
+// SetFilePointerEx takes LARGE_INTEGER by value — on the x64 ABI that is one
+// 8-byte integer register, identical to the Int64 below; the out position
+// crosses as an 8-byte box (null when unwanted), as before.
+@dllImport('SetFilePointerEx') declare fun setFilePointerExWin(handle: HANDLE, distance: Int64, outOld: ArrayPointer<UInt8>, method: DWORD): Int32
+// ─── Clocks ──────────────────────────────────────────────────────────────────
+@dllImport('GetTickCount64') declare fun getTickCount64(): UInt64
+fun hexaTickMs(): Float { return getTickCount64() as!Float }
+@dllImport('GetSystemTimeAsFileTime') declare fun getSystemTimeAsFileTime(time: LPFILETIME): Void
+// Unix-epoch wall-clock ms (FILETIME is 100ns ticks since 1601; the epoch
+// delta is the same constant fs.statInfoSync uses for mtimes).
+fun hexaWallMs(): Float {
+	var box ArrayByValue<UInt8, 8> = [0]
+
+	for i in 8 { box[i] = 0 }
+	getSystemTimeAsFileTime(box as!LPFILETIME)
+	let ticks = readU64LE(box as!ArrayPointer<UInt8>, 0)
+
+	if ticks < 116444736000000000u64 { return 0.0 }
+	return ((ticks - 116444736000000000u64) as!Float) / 10000.0
+}
+@dllImport('QueryPerformanceCounter') declare fun queryPerformanceCounter(counter: ArrayPointer<UInt8>): Int32
+@dllImport('QueryPerformanceFrequency') declare fun queryPerformanceFrequency(frequency: ArrayPointer<UInt8>): Int32
+var profFrequency Float = 0.0
+// High-resolution monotonic clock in ms (the frame profiler's clock; cached
+// frequency — QueryPerformanceFrequency never changes after boot).
+fun queryPerformanceCounterMs(): Float {
+	if profFrequency == 0.0 {
+		var freqBox ArrayByValue<UInt8, 8> = [0]
+
+		for i in 8 { freqBox[i] = 0 }
+		queryPerformanceFrequency(freqBox as!ArrayPointer<UInt8>)
+		profFrequency = readU64LE(freqBox as!ArrayPointer<UInt8>, 0) as!Float
+	}
+
+	if profFrequency == 0.0 { return 0.0 }
+	var ctrBox ArrayByValue<UInt8, 8> = [0]
+
+	for i in 8 { ctrBox[i] = 0 }
+	queryPerformanceCounter(ctrBox as!ArrayPointer<UInt8>)
+	return (readU64LE(ctrBox as!ArrayPointer<UInt8>, 0) as!Float) * 1000.0 / profFrequency
+}
+
+// ─── user32 window surface ──────────────────────────────────────────────────
+// HWNDs, window classes, the message loop and window manipulation, bound
+// directly from Hexa (no host shim): the generated TU is standalone, the
+// pointer-sized handle typedefs (HWND/HINSTANCE/WNDPROC…) come from the
+// runtime prologue (library/cxx/hexa.c), and user32/dwmapi link via the
+// pragma block above. Pattern per declare: clean scalar/pointer signatures
+// only; BOOL results travel as Int32, WPARAM as UInt64, LPARAM as Int64
+// (the 64-bit ABI words).
+//
+// A Hexa-side WndProc is a plain named top-level fun — assign it into the
+// class struct through the opaque pointer type and it lowers to the real
+// C function pointer (validated by Tests/wndproc-spike):
+// wc.lpfnWndProc = myWndProc as!WNDPROC
+// fun myWndProc(hwnd: HWND, msg: UInt32, w: UInt64, l: Int64): Int64 { ... }
+// Per-window dispatch inside the proc is the caller's map (HWND bits →
+// window record); unhandled messages go to defWindowProcWin below.
+//
+// Struct allocation follows the StartupInfoW pattern: malloc(sizeOf<T>()),
+// cast, zeroMemory, set fields (cbSize first for WNDCLASSEXW).
+
+@rename('HWND') declare class HWND { }
+@rename('HINSTANCE') declare class HINSTANCE { }
+@rename('HICON') declare class HICON { }
+@rename('HCURSOR') declare class HCURSOR { }
+@rename('HMENU') declare class HMENU { }
+@rename('HBRUSH') declare class HBRUSH { }
+@rename('HDC') declare class HDC { }
+@rename('WNDPROC') declare class WNDPROC { }
+
+// Window messages (WM_*)
+let wmNull UInt32 = 0u32
+let wmCreate UInt32 = 1u32
+let wmDestroy UInt32 = 2u32
+let wmMove UInt32 = 3u32
+let wmSize UInt32 = 5u32
+let wmActivate UInt32 = 6u32
+let wmSetFocus UInt32 = 7u32
+let wmKillFocus UInt32 = 8u32
+let wmPaint UInt32 = 15u32
+let wmClose UInt32 = 16u32
+let wmQuit UInt32 = 0x12u32
+let wmEraseBkgnd UInt32 = 0x14u32
+let wmSetCursor UInt32 = 0x20u32
+let wmGetMinMaxInfo UInt32 = 0x24u32
+let wmActivateApp UInt32 = 0x1Cu32
+let wmNcCalcSize UInt32 = 0x83u32
+let wmNcHitTest UInt32 = 0x84u32
+let wmKeyDown UInt32 = 0x100u32
+let wmKeyUp UInt32 = 0x101u32
+let wmChar UInt32 = 0x102u32
+let wmSysKeyDown UInt32 = 0x104u32
+let wmSysKeyUp UInt32 = 0x105u32
+let wmSysChar UInt32 = 0x106u32
+let wmCommand UInt32 = 0x111u32
+let wmSysCommand UInt32 = 0x112u32
+let wmTimer UInt32 = 0x113u32
+let wmMouseMove UInt32 = 0x200u32
+let wmLButtonDown UInt32 = 0x201u32
+let wmLButtonUp UInt32 = 0x202u32
+let wmRButtonDown UInt32 = 0x204u32
+let wmRButtonUp UInt32 = 0x205u32
+let wmMButtonDown UInt32 = 0x207u32
+let wmMButtonUp UInt32 = 0x208u32
+let wmMouseWheel UInt32 = 0x20Au32
+let wmMouseHWHEEL UInt32 = 0x20Eu32
+let wmXButtonDown UInt32 = 0x20Bu32
+let wmXButtonUp UInt32 = 0x20Cu32
+let wmLButtonDblClk UInt32 = 0x203u32
+let wmRButtonDblClk UInt32 = 0x206u32
+let wmMButtonDblClk UInt32 = 0x209u32
+let wmXButtonDblClk UInt32 = 0x20Du32
+let wmEnterSizeMove UInt32 = 0x231u32
+let wmExitSizeMove UInt32 = 0x232u32
+let wmCancelMode UInt32 = 0x1Fu32
+let wmDeadChar UInt32 = 0x103u32
+let wmSysDeadChar UInt32 = 0x105u32
+let wmCaptureChanged UInt32 = 0x215u32
+let wmGetDpiScaledSize UInt32 = 0x2E3u32
+let wmMouseLeave UInt32 = 0x2A3u32
+let wmDpiChanged UInt32 = 0x2E0u32
+let sizeRestored UInt32 = 0u32
+let sizeMinimized UInt32 = 1u32
+let sizeMaximized UInt32 = 2u32
+
+// Window class styles (CS_*) + styles (WS_*)
+let csVRedraw UInt32 = 1u32
+let csHRedraw UInt32 = 2u32
+let csDblClks UInt32 = 8u32
+let wsCaption UInt32 = 0x00C00000u32
+let wsSysMenu UInt32 = 0x00080000u32
+let wsThickFrame UInt32 = 0x00040000u32
+let wsMinimizeBox UInt32 = 0x00020000u32
+let wsMaximizeBox UInt32 = 0x00010000u32
+let wsVisible UInt32 = 0x10000000u32
+let wsOverlappedWindow UInt32 = 0x00CF0000u32
+// CW_USEDEFAULT (-2147483648) as a bitcast — the literal does not fit Int32.
+let cwUseDefault Int32 = 2147483648u32 as!Int32
+// ShowWindow commands (SW_*); swHide already exists above.
+let swShowNormal Int32 = 1
+let swShowMinimized Int32 = 2
+let swMaximize Int32 = 3
+let swShowNoActivate Int32 = 4
+let swShow Int32 = 5
+let swMinimizeCmd Int32 = 6
+let swRestore Int32 = 9
+let swShowDefault Int32 = 10
+// PeekMessage remove flags (PM_*)
+let pmNoRemove UInt32 = 0u32
+let pmRemove UInt32 = 1u32
+// TrackMouseEvent flags (TME_*)
+let tmeHover UInt32 = 1u32
+let tmeLeave UInt32 = 2u32
+// DWMWA_USE_IMMERSIVE_DARK_MODE (toolkit dark title bar)
+let dwmwaUseImmersiveDarkMode UInt32 = 20u32
+// SetWindowPos flags (SWP_*)
+let swpNoSize UInt32 = 0x00000001u32
+let swpNoZOrder UInt32 = 0x00000004u32
+let swpNoActivate UInt32 = 0x00000010u32
+// WM_SYSCOMMAND drag (SC_MOVE | HTCAPTION — wParam of SendMessageW is UInt64)
+let scMove UInt64 = 0xF010u64
+let htCaption UInt64 = 2u64
+// System cursors (MAKEINTRESOURCE ids for loadCursorWin)
+let idcArrow Int = 32512
+let idcIBeam Int = 32513
+let idcSizeWe Int = 32644
+let idcSizeNs Int = 32645
+let idcHand Int = 32649
+
+@struct
+class WinPoint {
+	var x: Int32
+	var y: Int32
+}
+
+@struct
+class WinRect {
+	var left: Int32
+	var top: Int32
+	var right: Int32
+	var bottom: Int32
+}
+
+// MSG (message/7): pt loads as two Int32s — layout-identical to POINT.
+@struct
+class WinMsg {
+	var hwnd: HWND
+	var message: UInt32
+	var wParam: UInt64
+	var lParam: Int64
+	var time: UInt32
+	var ptX: Int32
+	var ptY: Int32
+	var lPrivate: UInt32
+}
+
+@struct
+class WndClassExW {
+	var cbSize: UInt32
+	var style: UInt32
+	var lpfnWndProc: WNDPROC
+	var cbClsExtra: Int32
+	var cbWndExtra: Int32
+	var hInstance: HINSTANCE
+	var hIcon: HICON
+	var hCursor: HCURSOR
+	var hbrBackground: HBRUSH
+	var lpszMenuName: ConstArrayPointer<ClangWideChar>
+	var lpszClassName: ConstArrayPointer<ClangWideChar>
+	var hIconSm: HICON
+}
+
+@struct
+class WinTrackMouseEvent {
+	var cbSize: UInt32
+	var dwFlags: UInt32
+	var hwndTrack: HWND
+	var dwHoverTime: UInt32
+}
+
+@dllImport('RegisterClassExW') declare fun registerClassExWin(wc: WndClassExW): UInt16
+@dllImport('UnregisterClassW') declare fun unregisterClassWin(cls: ConstArrayPointer<ClangWideChar>): Int32
+@dllImport('CreateWindowExW') declare fun createWindowExWin(exStyle: UInt32, cls: ConstArrayPointer<ClangWideChar>, title: ConstArrayPointer<ClangWideChar>, style: UInt32, x: Int32, y: Int32, w: Int32, h: Int32, parent: HWND, menu: HMENU, inst: HINSTANCE, param: ArrayPointer<UInt8>): HWND
+@dllImport('DestroyWindow') declare fun destroyWindowWin(hwnd: HWND): Int32
+@dllImport('ShowWindow') declare fun showWindowWin(hwnd: HWND, cmd: Int32): Int32
+@dllImport('UpdateWindow') declare fun updateWindowWin(hwnd: HWND): Int32
+@dllImport('IsWindow') declare fun isWindowWin(hwnd: HWND): Int32
+@dllImport('DefWindowProcW') declare fun defWindowProcWin(hwnd: HWND, msg: UInt32, wParam: UInt64, lParam: Int64): Int64
+@dllImport('GetMessageW') declare fun getMessageWin(msg: WinMsg, hwnd: HWND, min: UInt32, max: UInt32): Int32
+@dllImport('PeekMessageW') declare fun peekMessageWin(msg: WinMsg, hwnd: HWND, min: UInt32, max: UInt32, remove: UInt32): Int32
+@dllImport('TranslateMessage') declare fun translateMessageWin(msg: WinMsg): Int32
+@dllImport('DispatchMessageW') declare fun dispatchMessageWin(msg: WinMsg): Int64
+@dllImport('PostMessageW') declare fun postMessageWin(hwnd: HWND, msg: UInt32, wParam: UInt64, lParam: Int64): Int32
+@dllImport('PostQuitMessage') declare fun postQuitMessageWin(code: Int32): Void
+@dllImport('SendMessageW') declare fun sendMessageWin(hwnd: HWND, msg: UInt32, wParam: UInt64, lParam: Int64): Int64
+@dllImport('BeginPaint') declare fun beginPaintWin(hwnd: HWND, paint: ArrayPointer<UInt8>): HDC
+@dllImport('EndPaint') declare fun endPaintWin(hwnd: HWND, paint: ArrayPointer<UInt8>): Int32
+@dllImport('ValidateRect') declare fun validateRectWin(hwnd: HWND, rect: WinRect): Int32
+@dllImport('GetClientRect') declare fun getClientRectWin(hwnd: HWND, rect: WinRect): Int32
+@dllImport('GetWindowRect') declare fun getWindowRectWin(hwnd: HWND, rect: WinRect): Int32
+@dllImport('SetWindowTextW') declare fun setWindowTextWin(hwnd: HWND, text: ConstArrayPointer<ClangWideChar>): Int32
+@dllImport('GetWindowTextW') declare fun getWindowTextWin(hwnd: HWND, buf: ArrayPointer<ClangWideChar>, max: Int32): Int32
+@dllImport('IsZoomed') declare fun isZoomedWin(hwnd: HWND): Int32
+@dllImport('IsIconic') declare fun isIconicWin(hwnd: HWND): Int32
+@dllImport('IsWindowVisible') declare fun isWindowVisibleWin(hwnd: HWND): Int32
+@dllImport('SetWindowPos') declare fun setWindowPosWin(hwnd: HWND, after: HWND, x: Int32, y: Int32, cx: Int32, cy: Int32, flags: UInt32): Int32
+@dllImport('GetDpiForWindow') declare fun getDpiForWindowWin(hwnd: HWND): UInt32
+@dllImport('GetDpiForSystem') declare fun getDpiForSystemWin(): UInt32
+@dllImport('SetProcessDpiAwarenessContext') declare fun setProcessDpiAwarenessContextWin(ctx: HANDLE): Int32
+@dllImport('SetThreadDpiAwarenessContext') declare fun setThreadDpiAwarenessContextWin(ctx: HANDLE): HANDLE
+@dllImport('LoadCursorW') declare fun loadCursorWin(inst: HINSTANCE, name: ConstArrayPointer<ClangWideChar>): HCURSOR
+@dllImport('SetCursor') declare fun setCursorWin(cursor: HCURSOR): HCURSOR
+@dllImport('LoadIconW') declare fun loadIconWin(inst: HINSTANCE, name: ConstArrayPointer<ClangWideChar>): HICON
+@dllImport('GetModuleHandleW') declare fun getModuleHandleWin(name: ConstArrayPointer<ClangWideChar>): HINSTANCE
+@dllImport('GetCursorPos') declare fun getCursorPosWin(pt: WinPoint): Int32
+@dllImport('ClientToScreen') declare fun clientToScreenWin(hwnd: HWND, pt: WinPoint): Int32
+@dllImport('ScreenToClient') declare fun screenToClientWin(hwnd: HWND, pt: WinPoint): Int32
+@dllImport('SetCapture') declare fun setCaptureWin(hwnd: HWND): HWND
+@dllImport('ReleaseCapture') declare fun releaseCaptureWin(): Int32
+@dllImport('GetCapture') declare fun getCaptureWin(): HWND
+@dllImport('SetTimer') declare fun setTimerWin(hwnd: HWND, id: UInt64, elapsed: UInt32, proc: WNDPROC): UInt64
+@dllImport('KillTimer') declare fun killTimerWin(hwnd: HWND, id: UInt64): Int32
+@dllImport('SetFocus') declare fun setFocusWin(hwnd: HWND): HWND
+@dllImport('GetForegroundWindow') declare fun getForegroundWindowWin(): HWND
+@dllImport('SetForegroundWindow') declare fun setForegroundWindowWin(hwnd: HWND): Int32
+@dllImport('TrackMouseEvent') declare fun trackMouseEventWin(ev: WinTrackMouseEvent): Int32
+@dllImport('GetAsyncKeyState') declare fun getAsyncKeyStateWin(vkey: Int32): Int16
+@dllImport('Sleep') declare fun sleepWin(ms: UInt32): Void
+@dllImport('GetKeyState') declare fun getKeyStateWin(vkey: Int32): Int16
+@dllImport('GetSystemMetrics') declare fun getSystemMetricsWin(idx: Int32): Int32
+@dllImport('LoadImageW') declare fun loadImageWin(inst: HINSTANCE, name: ConstArrayPointer<ClangWideChar>, imgType: UInt32, cx: Int32, cy: Int32, flags: UInt32): HICON
+@dllImport('CreateSolidBrush') declare fun createSolidBrushWin(color: UInt32): HBRUSH
+@dllImport('SystemParametersInfoW') declare fun systemParametersInfoWin(action: UInt32, param: UInt32, data: ArrayPointer<UInt8>, winIni: UInt32): Int32
+// System metrics indexes (SM_CXSMICON/SM_CYSMICON) + SPI wheel queries.
+let smCxSmIcon Int32 = 11
+let smCySmIcon Int32 = 12
+let spiGetWheelScrollLines UInt32 = 104u32
+let spiGetWheelScrollChars UInt32 = 105u32
+// DwmSetWindowAttribute takes the value by pointer (BOOL here) — pass a
+// 4-byte buffer; HRESULT travels as Int32.
+@dllImport('DwmSetWindowAttribute') declare fun dwmSetWindowAttributeWin(hwnd: HWND, attr: UInt32, value: ArrayPointer<UInt8>, size: UInt32): Int32
+
+// ─── Clipboard (user32 CF_UNICODETEXT) ───────────────────────────────────────
+// Hexa strings are UTF-16 natively, so no codepage conversion crosses here:
+// read locks the clipboard's wchar buffer and fromUTF16z copies it out;
+// write copies utf16() units into a GMEM_MOVEABLE block (ownership passes to
+// the clipboard on SetClipboardData — never freed after a successful set).
+let cfUnicodeText UInt32 = 13u32
+let gmemMoveable UInt32 = 0x00000002u32
+@dllImport('OpenClipboard') declare fun openClipboard(owner: HWND): Int32
+@dllImport('CloseClipboard') declare fun closeClipboard(): Int32
+@dllImport('EmptyClipboard') declare fun emptyClipboard(): Int32
+@dllImport('GetClipboardData') declare fun getClipboardData(format: UInt32): HANDLE
+@dllImport('SetClipboardData') declare fun setClipboardData(format: UInt32, data: HANDLE): HANDLE
+@dllImport('GlobalAlloc') declare fun globalAlloc(flags: UInt32, bytes: UInt64): HANDLE
+@dllImport('GlobalLock') declare fun globalLock(data: HANDLE): ArrayPointer<ClangWideChar>
+@dllImport('GlobalUnlock') declare fun globalUnlock(data: HANDLE): Int32
+@dllImport('GlobalFree') declare fun globalFree(data: HANDLE): HANDLE
+fun winGetClipboardText(owner: HWND): String {
+	if openClipboard(owner) == 0 { return '' }
+	let data = getClipboardData(cfUnicodeText)
+
+	if (data as!UInt64) == 0u64 {
+		closeClipboard()
+		return ''
+	}
+	let ptr = globalLock(data)
+
+	if (ptr as!UInt64) == 0u64 {
+		closeClipboard()
+		return ''
+	}
+	let text = String.fromUTF16z(ptr as!ConstArrayPointer<UInt16>)
+
+	globalUnlock(data)
+	closeClipboard()
+	return text
+}
+fun winSetClipboardText(text: String, owner: HWND): Bool {
+	if openClipboard(owner) == 0 { return false }
+	emptyClipboard()
+	let data = globalAlloc(gmemMoveable, ((text.length + 1) * 2) as!UInt64)
+
+	if (data as!UInt64) == 0u64 {
+		closeClipboard()
+		return false
+	}
+	let dst = globalLock(data)
+
+	if (dst as!UInt64) == 0u64 {
+		globalFree(data)
+		closeClipboard()
+		return false
+	}
+	let src = text.utf16()
+
+	for i in text.length { dst[i] = src[i] }
+	dst[text.length] = 0
+	globalUnlock(data)
+	let ok = (setClipboardData(cfUnicodeText, data) as!UInt64) != 0u64
+
+	if not ok { globalFree(data) }
+	closeClipboard()
+	return ok
+}
+
+// ─── Audio (winmm PlaySoundW) ────────────────────────────────────────────────
+let sndAsync UInt32 = 0x00000001u32
+let sndNoDefault UInt32 = 0x00000002u32
+let sndFilename UInt32 = 0x00020000u32
+@dllImport('PlaySoundW') declare fun playSoundW(path: ConstArrayPointer<ClangWideChar>, module: HINSTANCE, flags: UInt32): Int32
+
+// HWND null test (the NULL handle is a null pointer in this ABI).
+fun winHwndValid(hwnd: HWND): Bool {
+	return (hwnd as!UInt64) != 0u64
+}
+
+// MAKEINTRESOURCEW(id): a resource id bitcast to a name pointer
+// (LoadCursor IDC_ARROW = own makeIntResourceWin(32512), icons by id).
+fun winMakeIntResource(id: Int): ConstArrayPointer<ClangWideChar> {
+	return (id as!UInt64) as!ConstArrayPointer<ClangWideChar>
+}
+
+// GET_X_LPARAM / GET_Y_LPARAM: signed 16-bit halves of an LPARAM (mouse
+// coords, WM_SIZE cx/cy) and the HIWORD of a WPARAM (wheel delta) —
+// arithmetic only (bitwise ops on ints are unverified, see uNot32 above).
+fun winLoWordSigned(v: UInt64): Int {
+	let lo = v % 65536u64
+
+	if lo >= 32768u64 { return (lo as!Int) - 65536 }
+	return lo as!Int
+}
+
+fun winGetXLParam(l: Int64): Int {
+	return winLoWordSigned(l as!UInt64)
+}
+
+fun winGetYLParam(l: Int64): Int {
+	return winLoWordSigned((l as!UInt64) / 65536u64)
+}
+
+fun winGetWheelDelta(w: UInt64): Int {
+	return winLoWordSigned(w / 65536u64)
+}
+
+// DIP → physical pixels at a DPI (MulDiv rounding, like the host helpers):
+// the default window size in DIPs scaled for CreateWindowExW, which takes
+// physical coordinates. `v` is small (window geometry), Int32 cannot overflow.
+fun winPhysicalFromLogical(v: Int, dpi: UInt32): Int {
+	return (v * (dpi as!Int) + 48) / 96
+}
+
+// ─── shell32 folder picker (SHBrowseForFolderW) ─────────────────────────────
+// BROWSEINFOW (shellapi.h): pidlRoot/lpfn are pointers we pass as null /
+// opaque byte pointers (ITEMIDLIST is an opaque allocation owned by the
+// shell — freed with CoTaskMemFree after reading the path).
+@struct
+class BrowseInfoW {
+	var hwndOwner: HWND
+	var pidlRoot: ArrayPointer<UInt8>
+	var pszDisplayName: ArrayPointer<ClangWideChar>
+	var lpszTitle: ConstArrayPointer<ClangWideChar>
+	var ulFlags: UInt32
+	var lpfn: WNDPROC
+	var lParam: Int64
+	var iImage: Int32
+}
+
+@dllImport('SHBrowseForFolderW') declare fun shBrowseForFolderWin(bi: BrowseInfoW): ArrayPointer<UInt8>
+@dllImport('SHGetPathFromIDListW') declare fun shGetPathFromIDListWin(pidl: ArrayPointer<UInt8>, path: ArrayPointer<ClangWideChar>): Int32
+@dllImport('CoTaskMemFree') declare fun coTaskMemFreeWin(ptr: ArrayPointer<UInt8>): Void
+@dllImport('CoInitializeEx') declare fun coInitializeExWin(reserved: ArrayPointer<UInt8>, coInit: UInt32): Int32
+@dllImport('CoUninitialize') declare fun coUninitializeWin(): Void
+let bifReturnOnlyFsDirs UInt32 = 1u32
+// Per MS docs, SHBrowseForFolder FAILS under an MTA-initialized thread
+// when ulFlags carries BIF_NEWDIALOGSTYLE (or BIF_USENEWUI), so
+// winPickFolder sets this only when STA is in effect — see winPickFolder.
+let bifNewDialogStyle UInt32 = 64u32
+let coinitMultithreaded UInt32 = 0u32
+let coinitApartmentThreaded UInt32 = 2u32
+// RPC_E_CHANGED_MODE (0x80010106): CoInitializeEx rejected because the
+// thread already carries the OTHER apartment model — no init happened and
+// no matching CoUninitialize may be issued.
+let rpcEChangedMode UInt32 = 0x80010106u32
+
+// Modal folder picker; '' when cancelled. `owner` may be a null HWND.
+//
+// COM prerequisite (MS docs, SHBrowseForFolderW Remarks): "You must
+// initialize COM before you call SHBrowseForFolder" (STA when via
+// CoInitializeEx), and under COINIT_MULTITHREADED the call fails if
+// BIF_NEWDIALOGSTYLE/BIF_USENEWUI is set. The calling thread's apartment
+// is the host's business (uninitialized and MTA both break the naive
+// NEWDIALOGSTYLE picker — it returns NULL instantly, no dialog), so this
+// helper balances its own CoInitializeEx(STA) and picks the dialog style
+// by outcome:
+// S_OK/S_FALSE (0/1) -> STA in effect (ours, or already the caller's):
+// pair CoUninitialize; the new dialog style is allowed.
+// RPC_E_CHANGED_MODE -> another apartment (MTA) is already active on this
+// thread: do NOT uninitialize, and use the classic style — the ONLY style
+// that works under MTA.
+fun winPickFolder(title String, owner HWND): String {
+	let comHr = coInitializeExWin(null, coinitApartmentThreaded)
+	let comInited = comHr == 0 or comHr == 1
+	let comChangedMode = (comHr as!UInt32) == rpcEChangedMode
+	let biMem = malloc(sizeOf<BrowseInfoW>())
+	let bi = biMem as!BrowseInfoW
+	zeroMemory(bi as!ArrayPointer<UInt8>, sizeOf<BrowseInfoW>() as!UInt32)
+	var displayBuf ArrayByValue<UInt8, 520> = [0]
+
+	for i in 520 { displayBuf[i] = 0 }
+	bi.hwndOwner = owner
+	bi.pszDisplayName = displayBuf as!ArrayPointer<ClangWideChar>
+	bi.lpszTitle = title.utf16()
+	bi.ulFlags = comChangedMode ? bifReturnOnlyFsDirs : bifReturnOnlyFsDirs + bifNewDialogStyle
+	let pidl = shBrowseForFolderWin(bi)
+	free(biMem)
+
+	if comInited { coUninitializeWin() }
+
+	if (pidl as!UInt64) == 0u64 { return '' }
+	var pathBuf ArrayByValue<UInt8, 1040> = [0]
+
+	for i in 1040 { pathBuf[i] = 0 }
+	let ok = shGetPathFromIDListWin(pidl, pathBuf as!ArrayPointer<ClangWideChar>)
+	coTaskMemFreeWin(pidl)
+
+	if ok == 0 { return '' }
+	return String.fromUTF16z(pathBuf as!ConstArrayPointer<UInt16>)
+}
+
+// ─── Recycle Bin (shell32 SHFileOperationW) ──────────────────────────────────
+// SHFILEOPSTRUCTW (56 bytes on x64): HWND + UINT + two PCWSTR + two flags
+// dwords + two pointers. pFrom is a double-null-terminated list — one path
+// here, so a zeroed (len+2)-WCHAR buffer with the path copied in.
+@struct
+class SHFileOperationW {
+	var hwnd: HWND
+	var wFunc: UInt32
+	var pFrom: ConstArrayPointer<ClangWideChar>
+	var pTo: ConstArrayPointer<ClangWideChar>
+	var fFlags: UInt32
+	var fAnyOperationsAborted: Int32
+	var pNameMappings: ArrayPointer<UInt8>
+	var lpszProgressTitle: ConstArrayPointer<ClangWideChar>
+}
+let foDelete UInt32 = 3u32
+let fofSilent UInt32 = 0x00000004u32
+let fofNoConfirmation UInt32 = 0x00000010u32
+let fofAllowUndo UInt32 = 0x00000040u32
+let fofNoErrorUi UInt32 = 0x00000400u32
+@dllImport('SHFileOperationW') declare fun shFileOperationW(op: SHFileOperationW): Int32
+// Restorable delete (FOF_ALLOWUNDO → Recycle Bin), no UI. False on failure.
+fun winMoveToTrash(path: String): Bool {
+	if path == '' { return false }
+	let src = path.utf16()
+	let bufMem = malloc(((path.length + 2) * 2) as!UInt64)
+	let buf = bufMem as!ArrayPointer<ClangWideChar>
+
+	zeroMemory(bufMem as!ArrayPointer<UInt8>, ((path.length + 2) * 2) as!UInt32)
+
+	for i in path.length { buf[i] = src[i] }
+	let opMem = malloc(sizeOf<SHFileOperationW>())
+	let op = opMem as!SHFileOperationW
+
+	zeroMemory(op as!ArrayPointer<UInt8>, sizeOf<SHFileOperationW>() as!UInt32)
+	op.hwnd = null
+	op.wFunc = foDelete
+	op.pFrom = buf as!ConstArrayPointer<ClangWideChar>
+	op.pTo = null
+	op.fFlags = fofAllowUndo + fofNoConfirmation + fofSilent + fofNoErrorUi
+	let rc = shFileOperationW(op)
+	let aborted = op.fAnyOperationsAborted != 0
+
+	free(opMem)
+	free(bufMem)
+	return rc == 0 and not aborted
+}
