@@ -187,7 +187,7 @@ class GenCxx {
 			return false
 		}
 
-		if isAsync {
+		if isAsync, not fiberAwaitEnabled() {
 			return false
 		}
 
@@ -210,6 +210,65 @@ class GenCxx {
 				return false
 		}
 	}
+	var asyncReturnsBuilt = false
+	var asyncReturns: [String : NiceType] = [:]
+	fun promiseInnerOf(funcType: NiceType): NiceType? {
+		switch funcType {
+			case Function(_, returns):
+				switch returns {
+					case ClassInstance(c, g):
+						if c.name == 'Promise', g != null, g.length == 1 {
+							return g[0]
+						}
+					case _:
+				}
+				return returns
+			case _:
+				return null
+		}
+	}
+	fun buildAsyncReturns() {
+		if asyncReturnsBuilt {
+			return
+		}
+		asyncReturnsBuilt = true
+		for g in project.globalFuncs { switch g {
+				case Function(gname, _, _, _, funcType, _, isAsync):
+					if isAsync {
+						if let t = promiseInnerOf(funcType) {
+							asyncReturns.set(gname, t)
+						}
+					}
+				case _:
+			} }
+
+		for c in project.classes {
+			if c.template {
+				continue
+			}
+
+			for m in c.methods { switch m {
+					case Function(mname, _, _, _, funcType, _, isAsync):
+						if isAsync {
+							if let t = promiseInnerOf(funcType) {
+								asyncReturns.set(c.name + '_$' + mname, t)
+							}
+						}
+					case _:
+				} }
+
+			for m in c.staticMethods { switch m {
+					case Function(mname, _, _, _, funcType, _, isAsync):
+						if isAsync {
+							if let t = promiseInnerOf(funcType) {
+								asyncReturns.set(c.name + '_$' + mname, t)
+							}
+						}
+					case _:
+				} }
+		}
+	}
+
 	/// Fill `voidFuncs` once per emit (globals + methods, bare + qualified)
 	fun buildVoidFuncs() {
 		if voidFuncsBuilt {
@@ -217,6 +276,7 @@ class GenCxx {
 		}
 		voidFuncsBuilt = true
 		for g in project.globalFuncs { switch g {
+		voidFuncsBuilt = true for g in project.globalFuncs { switch g {
 				case Function(gname, _, _, _, funcType, _, _):
 					if isVoidReturnType(funcType) {
 						voidFuncs.set(gname, true)
@@ -446,6 +506,13 @@ class GenCxx {
 			header.push('// The generated code is subject to the original license')
 		}
 
+		if fiberAwaitEnabled() {
+			header.push('#define HEXA_FIBER_AWAIT 1')
+		}
+
+		if project.threadPool == true {
+			header.push('#define HEXA_THREAD_POOL 1')
+		}
 		header.push(Fs.readFileSync(__dirname + '/library/cxx/hexa.c').toString('utf8').split('\r\n').join('\n'))
 		header.push('#ifdef __cplusplus')
 		header.push('extern "C" \{')
@@ -545,6 +612,27 @@ class GenCxx {
 						insideAsyncFunction = _insideAsyncFunction
 						// out.push(' {};\n')
 						currentReturnType = _currentReturnType
+						var fiberSplit: String? = null
+						if isAsync, variadic == VariadicKind.NotVariadic, fiberAwaitEnabled() {
+							if let bodyExpr = expr {
+								fiberSplit = printAsyncFiberSplit(linkagePrefix(true, e.name + '_$' + name + '_') + printAsyncReturnType(funcType), e.name + '_$' + name + '_', args, funcType, variadic, bodyExpr, null)
+							}
+						}
+
+						if let fs = fiberSplit {
+							out.push(fs)
+						} else {
+							out.push(linkagePrefix(isAsync, e.name + '_$' + name + '_') + (isAsync? printAsyncReturnType(funcType) : printFunctionReturnType(funcType)))
+							out.push(' ' + e.name + '_$' + name + '_')
+							out.push(printFunctionArguments(args, funcType, variadic))
+							let _currentReturnType = currentReturnType
+							currentReturnType = getFunctionReturnType(funcType)
+							let _insideAsyncFunction = insideAsyncFunction
+							insideAsyncFunction = isAsync
+							out.push(' ' + (isAsync? printFunctionBody(expr, printFunctionReturnType(funcType)) : printBlock(expr)) + ';\n\n')
+							insideAsyncFunction = _insideAsyncFunction
+							currentReturnType = _currentReturnType
+						}
 				} }
 		}
 
@@ -636,6 +724,27 @@ class GenCxx {
 						out.push(' ' + (isAsync? printFunctionBody(expr, printFunctionReturnType(funcType)) : printBlock(expr)) + ';\n\n')
 						insideAsyncFunction = _insideAsyncFunction
 						currentReturnType = _currentReturnType
+						var fiberSplit: String? = null
+						if isAsync, variadic == VariadicKind.NotVariadic, fiberAwaitEnabled() {
+							if let bodyExpr = expr {
+								fiberSplit = printAsyncFiberSplit(linkagePrefix(true, e.name + '_$' + name + '_') + printAsyncReturnType(funcType), e.name + '_$' + name + '_', args, funcType, variadic, bodyExpr, null)
+							}
+						}
+
+						if let fs = fiberSplit {
+							out.push(fs)
+						} else {
+							out.push(linkagePrefix(isAsync, e.name + '_$' + name + '_') + (isAsync? printAsyncReturnType(funcType) : printFunctionReturnType(funcType)))
+							out.push(' ' + e.name + '_$' + name + '_')
+							out.push(printFunctionArguments(args, funcType, variadic))
+							let _currentReturnType = currentReturnType
+							currentReturnType = getFunctionReturnType(funcType)
+							let _insideAsyncFunction = insideAsyncFunction
+							insideAsyncFunction = isAsync
+							out.push(' ' + (isAsync? printFunctionBody(expr, printFunctionReturnType(funcType)) : printBlock(expr)) + ';\n\n')
+							insideAsyncFunction = _insideAsyncFunction
+							currentReturnType = _currentReturnType
+						}
 				} }
 			types.push('\n\};\n')
 		}
@@ -730,6 +839,27 @@ class GenCxx {
 							out.push(' ' + (isAsync? printFunctionBody(expr, printFunctionReturnType(funcType)) : printBlock(expr)) + ';\n\n')
 							insideAsyncFunction = _insideAsyncFunction
 							currentReturnType = _currentReturnType
+							var fiberSplit: String? = null
+							if isAsync, variadic == VariadicKind.NotVariadic, fiberAwaitEnabled() {
+								if let bodyExpr = expr {
+									fiberSplit = printAsyncFiberSplit(linkagePrefixFor(true, c.name + '_$' + name + '_') + printAsyncReturnType(funcType), c.name + '_$' + name + '_', args, funcType, variadic, bodyExpr, null)
+								}
+							}
+
+							if let fs = fiberSplit {
+								out.push(fs)
+							} else {
+								out.push(linkagePrefixFor(isAsync, c.name + '_$' + name + '_') + (isAsync? printAsyncReturnType(funcType) : printFunctionReturnType(funcType)))
+								out.push(' ' + c.name + '_$' + name + '_')
+								out.push(printFunctionArguments(args, funcType, variadic))
+								let _currentReturnType = currentReturnType
+								currentReturnType = getFunctionReturnType(funcType)
+								let _insideAsyncFunction = insideAsyncFunction
+								insideAsyncFunction = isAsync
+								out.push(' ' + (isAsync? printFunctionBody(expr, printFunctionReturnType(funcType)) : printBlock(expr)) + ';\n\n')
+								insideAsyncFunction = _insideAsyncFunction
+								currentReturnType = _currentReturnType
+							}
 					} }
 
 				continue
@@ -752,12 +882,22 @@ class GenCxx {
 
 			c.name = cName
 
+			var isArrayTag = false
+
 			switch c.classType {
 				case ClassInstance(kind, generics):
 					if kind.name == 'Array' and arrayCtorTags.indexOf(cName) < 0 {
 						arrayCtorTags.push(cName)
 					}
+				case ClassInstance(kind, _):
+					isArrayTag = classIsBuiltin(kind, NiceBuiltin.Array)
+				case Class(kind):
+					isArrayTag = classIsBuiltin(kind, NiceBuiltin.Array)
 				case _:
+			}
+
+			if isArrayTag, arrayCtorTags.indexOf(cName) < 0 {
+				arrayCtorTags.push(cName)
 			}
 
 			if c.name == 'Array' {
@@ -1085,20 +1225,18 @@ class GenCxx {
 							let vbind = '&' + c.name + '_$' + name + '_'
 							vtableBind.push(vbind)
 
-							out.push(linkagePrefixFor(isAsync, c.name + '_$' + name + '_') + (isAsync? printAsyncReturnType(funcType) : printFunctionReturnType(funcType)))
-							out.push(' ' + c.name + '_$' + name + '_')
-							out.push(printFunctionArguments(args, funcType, variadic))
 							let _currentReturnType = currentReturnType
-							currentReturnType = getFunctionReturnType(funcType)
-							customThis = '$this'
-							thisArgument = null
-							// TODO cache own vtable on function enter
-							// out.push(' \{\n\tprintf("\(c.name).\(name)()\\n");fflush(stdout);\n')
 							let _insideAsyncFunction = insideAsyncFunction
-							insideAsyncFunction = isAsync
+							var fiberSplit: String? = null
+							if isAsync, variadic == VariadicKind.NotVariadic, fiberAwaitEnabled() {
+								if let bodyExpr = expr {
+									fiberSplit = printAsyncFiberSplit(linkagePrefixFor(true, c.name + '_$' + name + '_') + printAsyncReturnType(funcType), c.name + '_$' + name + '_', args, funcType, variadic, bodyExpr, c.name + '_*')
+								}
+							}
 
-							if let expr = expr {
-								out.push(' ' + (isAsync? printFunctionBody(expr, printFunctionReturnType(funcType)) : printBlock(expr)) + ';\n\n')
+							if let fs = fiberSplit {
+								out.push(fs)
+								thisArgument = null
 							} else {
 								let temp = tempId++
 								let returns = printFunctionReturnType(funcType)
@@ -1108,14 +1246,34 @@ class GenCxx {
 								// return nothing, scalars cannot take nullptr)
 								if returns == 'void' {
 									out.push(' \{\n\tHEXA_UNREACHABLE(\(temp));\n\};\n\n')
+								out.push(linkagePrefixFor(isAsync, c.name + '_$' + name + '_') + (isAsync? printAsyncReturnType(funcType) : printFunctionReturnType(funcType)))
+								out.push(' ' + c.name + '_$' + name + '_')
+								out.push(printFunctionArguments(args, funcType, variadic))
+								currentReturnType = getFunctionReturnType(funcType)
+								customThis = '$this'
+								thisArgument = null
+								// TODO cache own vtable on function enter
+								// out.push(' \{\n\tprintf("\(c.name).\(name)()\\n");fflush(stdout);\n')
+								insideAsyncFunction = isAsync
+
+								if let expr = expr {
+									out.push(' ' + (isAsync? printFunctionBody(expr, printFunctionReturnType(funcType)) : printBlock(expr)) + ';\n\n')
 								} else {
 									out.push(' \{\n\tHEXA_UNREACHABLE(\(temp));\n\treturn (' + returns + ')0;\n\};\n\n')
+									let temp = tempId++
+									let returns = printFunctionReturnType(funcType)
+
+									if returns == 'void' {
+										out.push(' \{\n\tHEXA_UNREACHABLE(\(temp));\n\};\n\n')
+									} else {
+										out.push(' \{\n\tHEXA_UNREACHABLE(\(temp));\n\treturn (' + returns + ')0;\n\};\n\n')
+									}
 								}
+								insideAsyncFunction = _insideAsyncFunction
+								customThis = null
+								currentReturnType = _currentReturnType
 							}
-							insideAsyncFunction = _insideAsyncFunction
 							// out.push('\}\n')
-							customThis = null
-							currentReturnType = _currentReturnType
 
 							if false {
 								out.push(printFunctionReturnType(funcType))
