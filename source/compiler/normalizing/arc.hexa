@@ -251,6 +251,7 @@ class ArcInserter {
 		}
 
 		switch e {
+			case ImplicitCast(_, _, _): return false
 			case Array(_, _): return false
 			case Object(_, _, _): return false
 			case Map(_, _, _, _, _): return false
@@ -308,6 +309,7 @@ class ArcInserter {
 				}
 
 				let bt = this.niceTypeOf(base) ?? this.getType(base)
+				let bt = this.baseTypeOrElvis(base)
 
 					return true
 				}
@@ -357,6 +359,44 @@ class ArcInserter {
 		}
 	}
 
+	fun elvisFallbackType(e: Expression): NiceType? {
+		switch e {
+			case Elvis(_, otherwise): {
+					let o = otherwise as!Expression
+					return this.niceTypeOf(o) ?? this.getType(o) ?? this.elvisFallbackType(o)
+				}
+			case Parenthesis(inner): return this.elvisFallbackType(inner)
+			case ImplicitCast(_, to): return to
+			case UnsafeBitCast(_, to): return to
+			case RemoveNullability(_, result): return result
+			case Await(inner): {
+					let it = this.niceTypeOf(inner) ?? this.getType(inner) ?? this.elvisFallbackType(inner)
+
+					if it == null {
+						return null
+					}
+
+					switch it {
+						case ClassInstance(c, g):
+							if c.name == 'Promise', g != null, g.length == 1 { return g[0] }
+						case _:
+					}
+					return it
+				}
+			case Array(_, arrayType): return arrayType
+			case _: return null
+		}
+	}
+
+	fun baseTypeOrElvis(base: Expression): NiceType? {
+		let bt = this.niceTypeOf(base) ?? this.getType(base)
+
+		if bt != null {
+			return bt
+		}
+		return this.elvisFallbackType(base)
+	}
+
 	fun isHoistableDynamicRead(e: Expression): Bool {
 		if e == null {
 			return false
@@ -365,6 +405,7 @@ class ArcInserter {
 		switch e {
 			case Dot(base, _, _):
 				let bt = this.niceTypeOf(base) ?? this.getType(base)
+				let bt = this.baseTypeOrElvis(base)
 
 					return true
 				}
@@ -865,6 +906,11 @@ class ArcInserter {
 				return Statement.Call(this.hoistRec(func, out, true, false), nargs, expects, kind)
 			case Assign(target, value, to):
 				let ntarget = this.hoistRec(target, out, true, false)
+				let lcv = this.lowerCondValue(value, out)
+
+				if lcv != value {
+					return Statement.Assign(ntarget, lcv, to)
+				}
 				return Statement.Assign(ntarget, this.hoistRec(value, out, true, true), to)
 			case Assignop(target, op, value):
 				let ntargetop = this.hoistRec(target, out, true, false)
@@ -1266,6 +1312,8 @@ class ArcInserter {
 										} else {
 											els.spliceAndInsert(i + 2, 0, Statement.RefInc([left])) // Inc new after assign (i+1 is assign)
 											els.spliceAndInsert(i + 3, 0, Statement.DeferRefDec([temp])) // Dec old
+											els.spliceAndInsert(i + 2, 0, Statement.RefInc(this.slot(left))) // Inc new after assign (i+1 is assign)
+											els.spliceAndInsert(i + 3, 0, Statement.DeferRefDec(this.slot(temp))) // Dec old
 											i += 3 // Skip inserted
 										}
 									}
