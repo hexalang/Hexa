@@ -601,6 +601,144 @@ class FsDirentInfo {
 	fun isDirectory(): Bool { return isDir }
 }
 
+#if threadPool
+// Pool-backed read/write (skeleton): the blocking Win32 IO runs on a
+// runtime worker thread (hexa.c pool section); this wrapper awaits the job promise
+// on the CALLER thread and materializes the String there. The promise's
+// fulfilled value is just a completion signal (sentinel — NEVER a raw
+// pointer-as-Any: await/.then temp machinery would hexaRef payload bytes
+// at +8); the buffer is delivered via the descriptor (take-result), and
+// errors surface via the descriptor too, never as rejections, so the
+// wrapper throws owner-side. Default (threadPool off): sync path below.
+@rename('hexaPoolReadFileCached_')
+declare fun hexaPoolReadFileCached(path: String): Promise<Any>
+@rename('hexaPoolWriteFileCached_')
+declare fun hexaPoolWriteFileCached(path: String, content: String): Promise<Any>
+@rename('hexaPoolReaddirCached_')
+declare fun hexaPoolReaddirCached(path: String): Promise<Any>
+@rename('hexaPoolStatCached_')
+declare fun hexaPoolStatCached(path: String): Promise<Any>
+@rename('hexaPoolResultCount_')
+declare fun hexaPoolResultCount(promise: Any): Int
+@rename('hexaPoolEntryLen_')
+declare fun hexaPoolEntryLen(promise: Any, idx: Int): Int
+@rename('hexaPoolEntryIsDir_')
+declare fun hexaPoolEntryIsDir(promise: Any, idx: Int): Int
+@rename('hexaPoolEntryName_')
+declare fun hexaPoolEntryName(promise: Any, idx: Int): String
+@rename('hexaPoolStatAttrs_')
+declare fun hexaPoolStatAttrs(promise: Any): Int
+@rename('hexaPoolStatSize_')
+declare fun hexaPoolStatSize(promise: Any): Float
+@rename('hexaPoolStatMtimeMs_')
+declare fun hexaPoolStatMtimeMs(promise: Any): Float
+@rename('hexaPoolResultLen_')
+declare fun hexaPoolResultLen(promise: Any): Int
+@rename('hexaPoolResultError_')
+declare fun hexaPoolResultError(promise: Any): Int
+@rename('hexaPoolTakeResult_')
+declare fun hexaPoolTakeResult(promise: Any): Int64
+@rename('hexaPoolReleaseJob_')
+declare fun hexaPoolReleaseJob(promise: Any): Void
+@rename('hexaStringFromUtf8Bytes_')
+declare fun hexaStringFromUtf8Bytes(ptr: Int64, len: Int): String
+
+// Async wrappers: awaiting the slot promise directly (no .then hop, no
+// poll re-arm). The continuation runs on the OWNER thread after the
+// worker settles — materialization and Error construction stay
+// owner-side; the throw rejects this wrapper's promise, which the
+// caller's await rethrows at its own await point.
+//
+// NOT .then callbacks: a callback capturing `p` here reads recycled
+// closure-env memory under concurrent spawns (the callback env is only
+// borrowed into then's poll closure — fat-param capture without retain;
+// sequential reads hid it, concurrent reads read the OTHER job's
+// promise). In an async impl `p` is a plain frame local instead. See
+// docs/async-await-concept.md progress log (Perfide repo).
+async fun poolReadFile(path: String): String {
+	let p = hexaPoolReadFileCached(path)
+	await p
+	let err = hexaPoolResultError(p)
+
+	if err != 0 {
+		hexaPoolReleaseJob(p)
+		throw Error('readFile failed (win32 ' + err + '): ' + path)
+	}
+	let len = hexaPoolResultLen(p)
+	let buf = hexaPoolTakeResult(p)
+	let s = hexaStringFromUtf8Bytes(buf, len)
+	hexaPoolReleaseJob(p)
+	return s
+}
+
+// Pool-backed write (mirror of poolReadFile): the UTF-8 conversion and
+// the blocking WriteFile loop run on a runtime worker; this wrapper only
+// checks the descriptor error on the caller thread and throws owner-side.
+// No result buffer is taken; release frees the path/content copies.
+// Returns Any (null) rather than Void: the sync caller casts the
+// starter's Promise<Void> out of an Any-typed call result — a Void-typed
+// async call has no C value for the cast to read (typer rejects it).
+async fun poolWriteFile(path: String, content: String): Any {
+	let p = hexaPoolWriteFileCached(path, content)
+	await p
+	let err = hexaPoolResultError(p)
+	hexaPoolReleaseJob(p)
+
+	if err != 0 { throw Error('writeFile failed (win32 ' + err + '): ' + path) }
+	return null
+}
+
+// Pool-backed readdir: the FindFirstFileW walk runs on a worker into a
+// packed buffer; names/dir-flags materialize HERE (owner thread), one
+// String per entry. Parity with the sync surface: lookup failure yields
+// an EMPTY list (Fs.readdirSync returns [] when FindFirstFile fails) —
+// no throw. `path` arrives normalized (caller), worker appends `\*`.
+async fun poolReaddir(path: String, withTypes: Bool): [Any] {
+	let p = hexaPoolReaddirCached(path)
+	await p
+	var out: [Any] = []
+
+	if hexaPoolResultError(p) == 0 {
+		let count = hexaPoolResultCount(p)
+
+		for i in count {
+			let name = hexaPoolEntryName(p, i)
+
+			if withTypes {
+				out.push(FsDirentInfo(name, hexaPoolEntryIsDir(p, i) != 0))
+			} else {
+				out.push(name)
+			}
+		}
+	}
+	hexaPoolReleaseJob(p)
+	return out
+}
+
+// Pool-backed stat: GetFileAttributesExW on a worker; FsStatInfo built
+// HERE mirroring Fs.statInfoSync field-for-field (dirs: size/mtime stay
+// 0; any lookup failure -> default info with exists=false, no throw —
+// sync parity, callers check `.exists`).
+async fun poolStat(path: String): Any {
+	let p = hexaPoolStatCached(path)
+	await p
+	let info = FsStatInfo()
+
+	if hexaPoolResultError(p) == 0 {
+		info.exists = true
+		info.isDirectory = (hexaPoolStatAttrs(p) & 16) != 0
+		info.isFile = not info.isDirectory
+
+		if info.isFile {
+			info.size = hexaPoolStatSize(p)
+			info.mtimeMs = hexaPoolStatMtimeMs(p)
+		}
+	}
+	hexaPoolReleaseJob(p)
+	return info as Any
+}
+#end
+
 class FsPromisesImpl {
 	new () { }
 	fun readFile(path: String, encoding: String): Promise<String> { return Promise.resolve(Fs.readFileTextSync(path, encoding)) }
