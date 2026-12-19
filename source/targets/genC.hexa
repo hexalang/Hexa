@@ -6288,6 +6288,8 @@ class GenCxx {
 		r += 'if (d_ == nullptr) ' + lb + ' prev_ = nullptr; d_ = g_->inUse_; ' + rb + nl
 		r += 'struct HexaPad_* dead_ = nullptr; size_t freed_ = (size_t)0;' + nl
 		r += 'size_t cap_ = (g_->live_ >> 3) > HEXA_RECLAIM_MIN ? (g_->live_ >> 3) : HEXA_RECLAIM_MIN;' + nl
+		r += 'size_t cap_ = (g_->live_ >> 3) > hexaReclaimMin_ ? (g_->live_ >> 3) : hexaReclaimMin_;' + nl
+		r += 'if (hexaReclaimCap_ != (size_t)0) cap_ = hexaReclaimCap_;' + nl
 		r += 'if (stats_ != (uint8_t)0) cap_ = (size_t)-1;' + nl
 		r += 'size_t scanned_ = (size_t)0;' + nl
 		r += 'hexaVictims_ = (size_t)0;' + nl
@@ -6296,11 +6298,11 @@ class GenCxx {
 		r += 'struct HexaPad_* nd_ = d_->next_;' + nl
 		r += 'void* p_ = hexaChunkBaseIn_(d_, gidx_);' + nl
 		r += 'const void* tag_ = ((const void**)(p_))[0];' + nl
-		r += 'if (stats_ != (uint8_t)0 && tag_ == (const void*)(&String__$)) ' + lb + ' hexaStrLive_++; hexaStrBytes_ += (size_t)(((String_*)(p_))->bytesLength_); if ((size_t)(((String_*)(p_))->bytesLength_) > hexaStrMax_) hexaStrMax_ = (size_t)(((String_*)(p_))->bytesLength_); if ((size_t)(((String_*)(p_))->bytesLength_) >= (size_t)1048576) hexaStrBig_++; ' + rb + nl
+		r += 'if (stats_ == (uint8_t)1 && tag_ == (const void*)(&String__$)) ' + lb + ' hexaStrLive_++; hexaStrBytes_ += (size_t)(((String_*)(p_))->bytesLength_); if ((size_t)(((String_*)(p_))->bytesLength_) > hexaStrMax_) hexaStrMax_ = (size_t)(((String_*)(p_))->bytesLength_); if ((size_t)(((String_*)(p_))->bytesLength_) >= (size_t)1048576) hexaStrBig_++; ' + rb + nl
 		r += 'if (tag_ == nullptr) ' + lb + ' prev_ = d_; d_ = nd_; continue; ' + rb + nl
 		r += 'if (((const struct HexaHeader_*)(p_))->rc_ != (int32_t)0) ' + lb + ' prev_ = d_; d_ = nd_; continue; ' + rb + nl
 		r += 'if (hexaSweepMode_ == 4) ' + lb + ' prev_ = d_; d_ = nd_; continue; ' + rb + nl
-		r += 'if (tag_ == (const void*)(&String__$)) ' + lb + ' if (hexaSweepMode_ != 6) ' + lb + ' if (prev_ != nullptr) prev_->next_ = nd_; else g_->inUse_ = nd_; g_->live_--; hexaLiveNum_--; d_ = nd_; continue; ' + rb + ' ' + rb + nl
+		r += 'if (stats_ != (uint8_t)0 && hexaSw6CountOnly_ != (uint8_t)0) ' + lb + ' freed_++; prev_ = d_; d_ = nd_; continue; ' + rb + nl
 		r += 'if (hexaSweepMode_ == 2 && hexaTagIsArray_(tag_)) ' + lb + ' prev_ = d_; d_ = nd_; continue; ' + rb + nl
 		r += 'if (hexaSweepMode_ == 3) ' + lb + ' struct HexaReflect_* drf_ = HexaReflectFor_(tag_); if (drf_ != nullptr && drf_->destroy_ != nullptr) ' + lb + ' prev_ = d_; d_ = nd_; continue; ' + rb + ' ' + rb + nl
 		r += 'if (hexaVictims_ < 64) ' + lb + ' hexaVictims_++; if (hexaSweepVerbose_ != (uint8_t)0) ' + lb + ' struct HexaReflect_* vrf_ = HexaReflectFor_(tag_); FILE* vf_ = fopen("sweep-census.log", "a"); if (vf_ != nullptr) ' + lb + ' fprintf(vf_, "sweep-victim %s %p", (vrf_ != nullptr ? vrf_->className_() : hexaTagName_(tag_)), p_); if (tag_ == (const void*)(&String__$)) ' + lb + ' String_* s_ = (String_*)(p_); fprintf(vf_, " len=%d", (int)s_->length_); int32_t n_ = s_->length_ < (int32_t)12 ? s_->length_ : (int32_t)12; for (int32_t k_ = (int32_t)0; k_ < n_; k_++) fprintf(vf_, " %04x", (unsigned)(s_->bytes_[k_])); ' + rb + ' fputc(10, vf_); fclose(vf_); ' + rb + ' ' + rb + ' ' + rb + nl
@@ -6310,16 +6312,19 @@ class GenCxx {
 		r += 'freed_++;' + nl
 		r += 'd_ = nd_;' + nl
 		r += 'if (scanned_ >= cap_) break;' + nl
+		r += 'if (stats_ == (uint8_t)0 && hexaReclaimNeed_ != (size_t)0 && freed_ >= hexaReclaimNeed_) break;' + nl
 		r += rb + nl
 		r += 'if (d_ == nullptr) ' + lb + ' g_->prev_ = nullptr; g_->cur_ = nullptr; g_->done_ = (uint8_t)1; g_->headAt_ = (void*)g_->inUse_; ' + rb + ' else ' + lb + ' g_->prev_ = prev_; g_->cur_ = d_; g_->done_ = (uint8_t)0; ' + rb + nl
 		r += 'while (dead_ != nullptr) ' + lb + nl
 		r += 'struct HexaPad_* v_ = dead_; dead_ = v_->next_;' + nl
 		r += 'void* p_ = hexaChunkBaseIn_(v_, gidx_); const void* tag_ = ((const void**)(p_))[0];' + nl
 		r += 'const uint8_t* fw_ = HexaReflectFor_(tag_)->fields_; void* fc_ = (void*)p_; uint8_t fd_ = (uint8_t)0;' + nl
-		r += 'while ((fd_ = *fw_++) != (uint8_t)0) ' + lb + ' fc_ = (void*)((char*)fc_ + (size_t)fd_); void* slot_ = *(void**)fc_; if (slot_ != nullptr) hexaUnref(slot_); ' + rb + nl
-		r += 'if (tag_ == (const void*)(&AnyObject__$)) ' + lb + ' AnyObject_* o_ = (AnyObject_*)(p_); if (o_->entries_ != nullptr) ' + lb + ' for (size_t j_ = (size_t)0; j_ < (size_t)o_->count_; j_++) ' + lb + ' if (o_->entries_[j_].k_ != nullptr) hexaUnref((void*)(o_->entries_[j_].k_)); if (o_->entries_[j_].v_ != nullptr) hexaUnref((void*)(o_->entries_[j_].v_)); ' + rb + ' HEXA_FREE(o_->entries_, 0); ' + rb + ' ' + rb + ' else if (tag_ == (const void*)(&FatPair__$)) ' + lb + ' FatPair_* fp_ = (FatPair_*)(p_); if (fp_->env_ != nullptr) hexaUnref(fp_->env_); ' + rb + ' else ' + lb + ' struct HexaReflect_* rf_ = HexaReflectFor_(tag_); if (rf_ != nullptr && rf_->destroy_ != nullptr) rf_->destroy_(p_); ' + rb + nl
-		r += 'if (pools_ != (uint8_t)0) ' + lb + ' v_->next_ = g_->unused_; g_->unused_ = v_; ' + rb + ' else ' + lb + ' hexaPlatformRawFree(p_); ' + rb + nl
+		r += 'if (hexaWalkCls_ < 0) hexaWalkCls_ = (getenv("HEXA_WALK") != nullptr) ? 1 : 0;' + nl
+		r += 'if (hexaWalkCls_ == 1) ' + lb + ' const char* wnm_ = HexaReflectFor_(tag_)->className_(); const char* wpat_ = getenv("HEXA_WALK"); if (wnm_ != nullptr && wpat_ != nullptr && strstr(wnm_, wpat_) != nullptr) ' + lb + ' fprintf(stderr, "SWEEPWALK %s %p", wnm_, p_); uint8_t woff_ = (uint8_t)0; void* wc_ = (void*)p_; uint8_t wfd_ = (uint8_t)0; const uint8_t* wfw_ = fw_; while ((wfd_ = *wfw_++) != (uint8_t)0) ' + lb + ' woff_ = (uint8_t)(woff_ + wfd_); wc_ = (void*)((char*)wc_ + (size_t)wfd_); void* wsl_ = *(void**)wc_; fprintf(stderr, " +%u -> %p rc%d", (unsigned)woff_, wsl_, (wsl_ != nullptr) ? (int)((struct HexaHeader_*)wsl_)->rc_ : -1); ' + rb + ' fprintf(stderr, "\\n"); fflush(stderr); ' + rb + ' ' + rb + nl
+		r += 'hexaSw6Recycle_((size_t)(g_ - &hexaGroups_[0]), g_, v_, p_, pools_);' + nl
 		r += rb + nl
+		r += 'hexaReclaimScanned_ = scanned_;' + nl
+		r += 'hexaSw6Unlinked_ += freed_;' + nl
 		r += 'return freed_;' + nl
 		r += rb + nl
 		r += 'static void hexaSweep(void) ' + lb + nl
@@ -6333,9 +6338,11 @@ class GenCxx {
 		r += 'FILE* f_ = hexaCensusHandle_();' + nl
 		r += 'if (f_ != nullptr) ' + lb + ' struct HexaMemCounters_ mc_; mc_.cb_ = (unsigned long)sizeof(struct HexaMemCounters_); unsigned long long rssMB_ = (unsigned long long)0; unsigned long long comMB_ = (unsigned long long)0; if (K32GetProcessMemoryInfo(GetCurrentProcess(), (void*)&mc_, (unsigned long)sizeof(struct HexaMemCounters_))) ' + lb + ' rssMB_ = mc_.ws_ / ((unsigned long long)1048576); comMB_ = mc_.pagefile_ / ((unsigned long long)1048576); ' + rb + ' unsigned long long reused_ = (unsigned long long)0; unsigned long long groups_ = (unsigned long long)0; for (size_t gi_ = (size_t)0; gi_ < HEXA_GROUP_COUNT; gi_++) ' + lb + ' reused_ += (unsigned long long)hexaGroups_[gi_].reused_; if (hexaGroups_[gi_].live_ != (size_t)0) groups_++; ' + rb + ' fprintf(f_, "sweep mode=%d freed=%llu live=%llu rssMB=%llu committedMB=%llu strLive=%llu strBytes=%llu strMax=%llu strBig=%llu reused=%llu groups=%llu reclaims=%llu", hexaSweepMode_, (unsigned long long)freed_, (unsigned long long)hexaLiveNum_, rssMB_, comMB_, (unsigned long long)hexaStrLive_, (unsigned long long)hexaStrBytes_, (unsigned long long)hexaStrMax_, (unsigned long long)hexaStrBig_, reused_, groups_, reclaims_); fputc(10, f_); fflush(f_); ' + rb + nl
 		r += 'hexaHistDump();' + nl
+		r += 'if (f_ != nullptr) ' + lb + ' unsigned long long sw6res_ = (unsigned long long)0, sw6live_ = (unsigned long long)0, sw6blk_ = (unsigned long long)0, sw6died_ = (unsigned long long)0, sw6debt_ = (unsigned long long)0, sw6peak_ = (unsigned long long)0; hexaSw6Stats_(&sw6res_, &sw6live_, &sw6blk_, &sw6died_, &sw6debt_, &sw6peak_); fprintf(f_, "pooled mode=%d reservedKB=%llu liveKB=%llu peakKB=%llu blocks=%llu died=%llu debt=%llu", hexaReclaimMode_, sw6res_, sw6live_, sw6peak_, sw6blk_, sw6died_, sw6debt_); fputc(10, f_); fflush(f_); hexaSw6StatsDump_(f_); ' + rb + nl
 		r += 'hexaSiteDump();' + nl
 		r += 'hexaHolderScan();' + nl
 		r += 'hexaFpDump_();' + nl
+		r += 'hexaSw6OnFullPass_();' + nl
 		r += 'hexaSweeping_ = (uint8_t)0;' + nl
 		r += rb + nl
 		return r
@@ -6373,6 +6380,14 @@ class GenCxx {
 		}
 	}
 
+	fun discardDynGuard(text: String): String {
+		if dynResTemp != '' and text.includes(dynResTemp + ' : ') {
+			metaBlock.push('HexaDeferCountedDecPtr_ ' + dynResTemp + 'g((void**)&(' + dynResTemp + '))')
+			dynResTemp = ''
+		}
+		return text
+	}
+
 	fun printDynamicCall(callee: Expression, args: [Expression], expects: [NiceType]?): String { // Bare function designators are directly callable (plain globals by
 		// name, lifted closures via their thin wrappers) — no `Any`
 		// conversion involved, so keep the normal typed call (status quo).
@@ -6386,13 +6401,20 @@ class GenCxx {
 		let fok = '_$fok' + t
 		var byName = ''
 		var calleeSrc = ''
+		var recvDyn = ''
 
 		if let dc = dotCallee(callee) {
 			switch dc {
 				case Dot(base, dname, _):
 					if isAnyShapedReceiver(base) {
 						byName = printExpression(Expression.String(dname))
+						let savedDynRes = dynResTemp
+						dynResTemp = ''
 						calleeSrc = printExpression(base)
+						if dynResTemp != '' and calleeSrc.includes(dynResTemp + ' : ') {
+							recvDyn = dynResTemp
+						}
+						dynResTemp = savedDynRes
 					}
 				case _:
 			}
@@ -6402,6 +6424,10 @@ class GenCxx {
 			calleeSrc = printExpression(callee)
 		}
 		metaBlock.push('Any_* ' + ftmp + ' = ' + calleeSrc)
+
+		if byName != '' and isDynReadText(calleeSrc) {
+			metaBlock.push('HexaDeferCountedDecPtr_ ' + ftmp + 'g((void**)&(' + ftmp + '))')
+		}
 		var boxes: [String] = []
 		var freshSlots: [Int] = []
 
@@ -6435,6 +6461,7 @@ class GenCxx {
 				if not inStaticInit {
 					metaBlock.push('HexaDeferCountedDecPtr_ ' + fargv + 'g' + slot + '((void**)&(' + fargv + '[' + slot + ']))')
 				}
+				metaBlock.push('HexaDeferCountedDecPtr_ ' + fargv + 'g' + slot + '((void**)&(' + fargv + '[' + slot + ']))')
 			}
 			argvUse = fargv
 		}
@@ -6444,6 +6471,10 @@ class GenCxx {
 		if byName != '' {
 			metaBlock.push('if (' + ftmp + ' != nullptr) \{ struct HexaReflect_* rf_ = HexaReflectFor_(((const void**)(' + ftmp + '))[0]); if (rf_ != nullptr && rf_->callByName_ != nullptr) \{ ' + fres + ' = rf_->callByName_((void*)(' + ftmp + '), ' + byName + ', ' + args.length + ', ' + argvUse + '); ' + fok + ' = 1; \} \}')
 			metaBlock.push('HEXA_ASSERT(' + ftmp + ' == nullptr || ' + fok + ' != 0, "dynamic call: payload has no callByName_ dispatch - invoke-by-name slot missing from its vtable")')
+			if recvDyn != '' {
+				metaBlock.push('HexaDeferCountedDecPtr_ ' + recvDyn + 'g((void**)&(' + recvDyn + '))')
+			}
+			dynResTemp = fres
 			return '(' + fok + ' ? ' + fres + ' : (Any_*)(size_t)(&HexaNone_))'
 		}
 		// F10.5: `FatPair_.call_` is the argv-ABI thunk of the boxed impl (the
@@ -6453,6 +6484,7 @@ class GenCxx {
 		metaBlock.push('if (' + ftmp + ' != nullptr) \{ struct HexaReflect_* rf_ = HexaReflectFor_(((const void**)(' + ftmp + '))[0]); if (rf_ != nullptr && rf_->call_ != nullptr) \{ ' + fres + ' = rf_->call_((void*)(' + ftmp + '), ' + args.length + ', ' + argvUse + '); ' + fok + ' = 1; \} \}')
 		metaBlock.push('HEXA_ASSERT(!Any_isFatPair_(' + ftmp + ') || ' + fok + ' != 0, "dynamic call: fat pair without a call thunk (F10.5)")')
 		metaBlock.push('if (' + ftmp + ' != nullptr && Any_isFatPair_(' + ftmp + ') && ((FatPair_*)(' + ftmp + '))->owned_ != (int32_t)0) hexaUnref((void*)(' + ftmp + '))')
+		dynResTemp = fres
 		return '(' + fok + ' ? ' + fres + ' : (Any_*)(size_t)(&HexaNone_))'
 	}
 
@@ -6509,7 +6541,7 @@ class GenCxx {
 				// Previously only the ptr half survived. Leaf shapes only
 				// (composites have no addressable pair — see isBoxableFat).
 				if i < exp.length, stringifyType(exp[i]) == 'Any_*', isBoxableFat(args[i]) or isBareFunctionDesignator(args[i]) {
-					results.push(anyArgBox(args[i]))
+					results.push(mintGuardAnyText(anyArgBox(args[i])))
 					continue
 				}
 
@@ -6586,6 +6618,7 @@ class GenCxx {
 		switch t {
 			case ClassInstance(c, g):
 				if c.name == 'Promise', g != null, g.length == 1 {
+				if c.builtin == NiceBuiltin.Promise, g != null, g.length == 1 {
 					return t
 				}
 			case _:
@@ -6595,8 +6628,8 @@ class GenCxx {
 			case Nullable(inner):
 				return NiceType.ClassInstance(project.classPromise, [NiceType.unwrapNullable(inner)])
 			case UnknownNullable(handle):
-				if handle.value != null {
-					return Type.ClassInstance(project.typer.typePromise, [Type.unwrapNullable(handle.value)])
+				if handle != null {
+					return NiceType.ClassInstance(project.classPromise, [NiceType.unwrapNullable(handle)])
 				}
 				return NiceType.ClassInstance(project.classPromise, [project.typeAny])
 			case null:
@@ -6611,6 +6644,141 @@ class GenCxx {
 			case _:
 				return stringifyType(promiseOf(project.typeVoid))
 		} }
+
+	fun printAsyncFiberSplit(prefix: String, emittedName: String, args: [String], funcType: NiceType, variadic: VariadicKind, expr: Statement, selfType: String?): String? {
+		if variadic != VariadicKind.NotVariadic {
+			return null
+		}
+
+		if args.length > 0, args[0] == '$env' {
+			return null
+		}
+
+		var argTypes: [NiceFunctionArgument] = []
+
+		switch funcType {
+			case Function(types, _):
+				argTypes = types
+			case _:
+				return null
+		}
+
+		let savedThisArgument = thisArgument
+
+		if let st = selfType {
+			thisArgument = st + ' $this'
+		} else {
+			thisArgument = null
+		}
+		let signature = printFunctionArguments(args, funcType, variadic)
+		thisArgument = savedThisArgument
+
+		var fields = ''
+		var fills = ''
+		var unpacks = ''
+		var releases = ''
+
+		if let st = selfType {
+			fields += st + ' self_; '
+			fills += 'r_->self_ = $this; hexaRef($this); '
+			unpacks += st + ' $this = r_->self_; '
+			releases += 'hexaUnref(r_->self_); '
+		}
+
+		var fixedLen = args.length
+		var restElem: NiceType? = null
+
+		if argTypes.length > 0, args.length > 0 {
+			switch argTypes[argTypes.length - 1].dataType {
+				case Rest(elem, native):
+					if not native {
+						restElem = elem
+						fixedLen = args.length - 1
+					}
+				case _:
+			}
+		}
+
+		for a in fixedLen {
+			let t = argTypes[a].dataType
+
+			if isFatValueType(t) {
+				let ptrType = stringifyType(t)
+				fields += ptrType + ' ' + args[a] + '$ptr_; void* ' + args[a] + '$env_; '
+				fills += 'r_->' + args[a] + '$ptr_ = ' + args[a] + '$ptr_; r_->' + args[a] + '$env_ = ' + args[a] + '$env_; '
+				unpacks += ptrType + ' ' + args[a] + '$ptr_ = r_->' + args[a] + '$ptr_; void* ' + args[a] + '$env_ = r_->' + args[a] + '$env_; '
+				continue
+			}
+			let ct = stringifyType(t)
+
+			if ct == 'void' {
+				continue
+			}
+			fields += ct + ' ' + args[a] + '_; '
+			fills += 'r_->' + args[a] + '_ = ' + args[a] + '_; '
+			unpacks += ct + ' ' + args[a] + '_ = r_->' + args[a] + '_; '
+
+			if ct.endsWith('*') {
+				fills += 'hexaRef(' + args[a] + '_); '
+				releases += 'hexaUnref(r_->' + args[a] + '_); '
+			}
+		}
+
+		if let elem = restElem {
+			let elemC = stringifyType(elem)
+			fields += 'int32_t $nrest_; ' + elemC + '* $rest_; '
+			fills += 'r_->$nrest_ = $nrest_; r_->$rest_ = $rest_; '
+			unpacks += 'int32_t $nrest_ = r_->$nrest_; ' + elemC + '* $rest_ = r_->$rest_; '
+			fills += 'hexaRef($rest_); '
+			releases += 'hexaUnref(r_->$rest_); '
+		}
+
+		let recName = emittedName + '$rec_'
+		let implName = emittedName + '$impl_'
+		let trampName = emittedName + '$task_'
+		let promiseC = printAsyncReturnType(funcType)
+		let promiseS = promiseC.substr(0, promiseC.length - 1)
+		var r = 'struct ' + recName + ' \{ HexaPromiseBase* promise_; struct HexaTask_* task_; ' + fields + '\};\n'
+
+		r += 'static struct Any_* ' + implName + '(struct ' + recName + '* r_) \{\n' + unpacks + '\n'
+		let savedCustomThis = customThis
+		let savedInsideAsync = insideAsyncFunction
+		let savedInsideImpl = insideAsyncImpl
+		let savedReturnType = currentReturnType
+
+		if selfType != null {
+			customThis = '$this'
+		} else {
+			customThis = null
+		}
+		insideAsyncFunction = true
+		insideAsyncImpl = true
+		currentReturnType = getFunctionReturnType(funcType)
+		r += printFunctionBody(expr, printFunctionReturnType(funcType))
+		insideAsyncImpl = savedInsideImpl
+		insideAsyncFunction = savedInsideAsync
+		customThis = savedCustomThis
+		currentReturnType = savedReturnType
+		r += '\n}\n'
+
+		r += 'static void ' + trampName + '(void* rec_) \{\n'
+		r += 'struct ' + recName + '* r_ = (struct ' + recName + '*)rec_;\n'
+		r += 'HexaPromiseBase* p_ = r_->promise_;\n'
+		r += 'try \{ p_->value_ = ' + implName + '(r_); p_->state_ = 1; \} catch (struct Error_* e_) \{ p_->reason_ = (struct Any_*)(size_t)(e_); p_->state_ = 2; \} catch (...) \{ if (!hexaPromiseCatch_((void*)p_)) ExitProcess(3); \}\n'
+		r += releases + '\n'
+		r += 'struct HexaTask_* task_ = r_->task_; HEXA_FREE(r_, 0);\n'
+		r += 'hexaTaskFinish_(task_);\n}\n'
+
+		r += prefix + ' ' + emittedName + signature + ' \{\n'
+		r += 'void** mem_ = (void**)HEXA_NEW(sizeof(' + promiseS + '));\n'
+		r += 'mem_[0] = (void*)(&' + promiseS + '_$);\n'
+		r += 'HexaPromiseBase* p_ = (HexaPromiseBase*)mem_; p_->rc_ = 2; p_->state_ = 0; p_->value_ = nullptr; p_->reason_ = nullptr;\n'
+		r += 'struct ' + recName + '* r_ = (struct ' + recName + '*)HEXA_RAW_NEW(sizeof(struct ' + recName + '));\n'
+		r += fills + '\n'
+		r += 'return (' + promiseC + ')hexaTaskStart_((void*)p_, &' + trampName + ', (void*)r_, "' + emittedName + '");\n'
+		r += '}\n'
+		return r
+	}
 
 	/// F9: one `extern "C++"` region after Types (structs complete for
 	/// `sizeof`, before async funs needing traits). Per collected `Promise_X_`:
@@ -6652,6 +6820,26 @@ class GenCxx {
 		r += '  ' + rb + nl
 		r += '  return HexaAwaiter' + lb + '(void*)nullptr, p_' + rb + ';' + nl
 		r += rb + nl
+		if fiberAwaitEnabled() {
+			r += 'static inline struct Any_* hexaAwaitAnyFiber_(struct Any_* p_) ' + lb + nl
+			r += '  if (p_ != nullptr) ' + lb + nl
+			r += '    int64_t v_ = (int64_t)p_;' + nl
+			r += '    if (v_ < (int64_t)-65536 || v_ > (int64_t)65536) ' + lb + nl
+			r += '      if (hexaIsPromiseTag_(((const void**)p_)[0])) return hexaAwait_((void*)p_);' + nl
+			r += '    ' + rb + nl
+			r += '  ' + rb + nl
+			r += '  return p_;' + nl
+			r += rb + nl
+		}
+
+		if project.threadPool == true, promiseStructs.includes('Promise_$Any_') {
+			r += 'static void* hexaNewPromiseAny_(void) ' + lb + nl
+			r += '  void** mem_ = (void**)HEXA_NEW(sizeof(Promise_$Any_));' + nl
+			r += '  mem_[0] = (void*)(&Promise_$Any__$);' + nl
+			r += '  HexaPromiseBase* pb_ = (HexaPromiseBase*)mem_; pb_->rc_ = 2; pb_->state_ = 0; pb_->value_ = nullptr; pb_->reason_ = nullptr;' + nl
+			r += '  return (void*)mem_;' + nl
+			r += rb + nl
+		}
 
 		if promiseStructs.length > 0 {
 			for s in promiseStructs {
@@ -6728,6 +6916,18 @@ class GenCxx {
 		}
 
 		return printTypeConverter('nullptr', Type.UnknownNullable({ value: null }), to)
+		return printTypeConverter('nullptr', NiceType.UnknownNullable(null), to)
+	}
+
+	fun boxBinopResult(raw: String, op: Token, aSide: String, bSide: String): String {
+		if op == Token.Equal or op == Token.Unequal or op == Token.Less or op == Token.LessOrEqual or op == Token.Greater or op == Token.GreaterOrEqual or op == Token.LogicalAnd or op == Token.LogicalOr or op == Token.KAnd or op == Token.KOr {
+			return '(struct Any_ *) (size_t) (Any_boxInt_((int64_t)(' + raw + ')))'
+		}
+
+		if aSide == 'double' or aSide == 'float' or bSide == 'double' or bSide == 'float' {
+			return 'Any_boxFloat_(' + raw + ')'
+		}
+		return '(struct Any_ *) (size_t) (Any_boxInt_((int64_t)(' + raw + ')))'
 	}
 
 	/// Casts a dynamic (`Any_*`/proxy) operand to the peer operand's C type.
@@ -6763,6 +6963,7 @@ class GenCxx {
 		}
 
 		if fromType == project.typer.typeAny {
+		if NiceType.isBuiltin(fromType, NiceBuiltin.Any) {
 			// F7: bridge through `size_t` (not a raw pointer cast) — the Nice
 			// type may say `Any` while the C value is a scalar (widened-field
 			// debt, e.g. `layout.statusBarHeight_`); raw `(Any*)(int32)` is
@@ -6849,16 +7050,19 @@ class GenCxx {
 		}
 
 		if fromType == project.typer.typeBool {
+		if NiceType.isBuiltin(fromType, NiceBuiltin.Bool) {
 			return 'Any_fromBool(' + string + ')'
 		}
 
 		// D7: real `Any` payloads (were null stubs). Widening conversions are
 		// value-preserving; `UInt64` reinterprets (narrow spot, documented).
 		if fromType == project.typer.typeInt {
+		if NiceType.isBuiltin(fromType, NiceBuiltin.Int) {
 			return 'Any_boxInt_(' + string + ')'
 		}
 
 		if fromType == project.typer.typeInt8 or fromType == project.typer.typeInt16 or fromType == project.typer.typeInt32 {
+		if NiceType.isBuiltin(fromType, NiceBuiltin.Int8) or NiceType.isBuiltin(fromType, NiceBuiltin.Int16) or NiceType.isBuiltin(fromType, NiceBuiltin.Int32) {
 			return 'Any_boxInt_(' + string + ')'
 		}
 
