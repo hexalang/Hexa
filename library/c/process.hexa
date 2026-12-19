@@ -182,6 +182,33 @@ class ChildProcStdin {
 	var closed: Bool = false
 	new () { }
 	fun write(data: Any): Void {
+#if threadPool
+		// Threaded procs (data listeners registered): enqueue onto the
+		// writer loop's queue — the blocking WriteFile runs on a pool
+		// worker, never on the caller's thread. Ordering preserved by
+		// the single writer loop.
+		if owner != null {
+			if let o = owner {
+				let oc = o as!ChildProc
+
+				if oc.threaded {
+					if closed or hWrite == null { return }
+					var b: Buffer = Buffer.alloc(0)
+
+					if data is Buffer {
+						if let bb = data as!Buffer { b = bb }
+					} else if data is String {
+						if let s = data as!String { b = Buffer.from(s, 'utf8') }
+					} else {
+						return
+					}
+					oc.writeQueue.push(b)
+					procWakeWriter(oc)
+					return
+				}
+			}
+		}
+#end
 		if closed or hWrite == null { return }
 		var bytes ArrayPointer<UInt8> = Buffer.alloc(0).bytes
 		var total = 0
@@ -219,6 +246,22 @@ class ChildProcStdin {
 		}
 	}
 	fun end(data: Any? = null): Void {
+#if threadPool
+		if owner != null {
+			if let o = owner {
+				let oc = o as!ChildProc
+
+				if oc.threaded {
+					if data != null {
+						if let d = data { write(d) }
+					}
+					closing = true
+					procWakeWriter(oc)
+					return
+				}
+			}
+		}
+#end
 		if data != null {
 			if let d = data { write(d) }
 		}
@@ -289,6 +332,104 @@ class ChildProc {
 		terminateProcessWin(hProcess, 1u32)
 	}
 }
+#if threadPool
+// ── Threaded pipe loops (pool jobs; continuations on the owner thread) ────
+// Started lazily by the first stdout/stderr 'data' listener (LSP, terminal
+// shells). Collecting procs (exec/spawnSync) never register one and keep
+// the drainProcPipes poll path untouched.
+@rename('hexaPoolPipeReadCached_')
+declare fun hexaPoolPipeReadCached(handle: Int64): Promise<Any>
+@rename('hexaPoolPipeWriteCached_')
+declare fun hexaPoolPipeWriteCached(handle: Int64, data: Buffer): Promise<Any>
+@rename('hexaMemcpyRaw_')
+declare fun hexaMemcpyRaw(dst: Int64, src: Int64, len: Int): Void
+@rename('hexaFreeRaw_')
+declare fun hexaFreeRaw(ptr: Int64): Void
+
+// Take-result bytes -> Buffer (copies into a fresh alloc, frees the raw).
+fun bufferFromRawOwned(ptr: Int64, len: Int): Buffer {
+	let b = Buffer.alloc(len)
+
+	if len > 0 and ptr != 0 { hexaMemcpyRaw(b.bytes as!Int64, ptr, len) }
+	hexaFreeRaw(ptr)
+	return b
+}
+
+fun startProcReaders(proc: ChildProc): Void {
+	if proc.threaded { return }
+	proc.threaded = true
+
+	if proc.hStdoutRead != null { procReaderLoop(proc, false) }
+
+	if proc.hStderrRead != null { procReaderLoop(proc, true) }
+
+	if proc.stdin.hWrite != null { procWriterLoop(proc) }
+}
+
+async fun procReaderLoop(proc: ChildProc, isErr: Bool): Void {
+	while true {
+		let pipeH: HANDLE = isErr ? proc.hStderrRead : proc.hStdoutRead
+
+		if pipeH == null { break }
+		let p = hexaPoolPipeReadCached(pipeH as!Int64)
+		await p
+		let len = hexaPoolResultLen(p)
+		let ptr = hexaPoolTakeResult(p)
+		hexaPoolReleaseJob(p)
+
+		if len <= 0 or ptr == 0 { break }
+		let slice = bufferFromRawOwned(ptr, len)
+
+		if isErr {
+			proc.stderr.emitData(slice)
+
+			if proc.collecting { proc.errChunks.push(slice) }
+		} else {
+			proc.stdout.emitData(slice)
+
+			if proc.collecting { proc.outChunks.push(slice) }
+		}
+	}
+}
+
+fun procWakeWriter(proc: ChildProc): Void {
+	if proc.writeWake != null {
+		if let w = proc.writeWake {
+			proc.writeWake = null
+			w(null)
+		}
+	}
+}
+
+// Single writer per proc: preserves message ordering, blocking writes
+// run on pool workers. end() (closing=true) drains then force-closes.
+async fun procWriterLoop(proc: ChildProc): Void {
+	while true {
+		if proc.writeQueue.length == 0 {
+			if proc.stdin.closing {
+				proc.stdin.forceClose()
+				return
+			}
+			await new Promise<Any>(fun (resolve) { proc.writeWake = resolve })
+			continue
+		}
+		let buf = proc.writeQueue[0]
+		proc.writeQueue.splice(0, 1)
+
+		if proc.stdin.hWrite == null { continue }
+		let p = hexaPoolPipeWriteCached(proc.stdin.hWrite as!Int64, buf)
+		await p
+		let err = hexaPoolResultError(p)
+		hexaPoolReleaseJob(p)
+
+		if err != 0 {
+			// Broken pipe (sync write also just returns): drop pending.
+			proc.writeQueue = []
+			return
+		}
+	}
+}
+#end
 // One inheritable SECURITY_ATTRIBUTES blob (nLength=12, bInherit=1).
 fun inheritableAttrs(): ArrayPointer<UInt8> {
 	let mem = malloc(24u64)
@@ -1355,6 +1496,129 @@ fun httpSingleRequest(method: String, u: HttpUrl, headers: Any?, body: Buffer?, 
 	winHttpCloseHandle(session)
 	return true
 }
+#if threadPool
+// ── Threaded HTTP (pool job per round trip; redirect loop owner-side) ─────
+// The raw WinHTTP exchange runs on a pool worker (hexa.c hexaPoolExecHttp_);
+// this wrapper only marshals header text in/out and follows redirects.
+// Error strings mirror httpSingleRequest stage-for-stage.
+@rename('hexaPoolHttpCached_')
+declare fun hexaPoolHttpCached(method: String, host: String, path: String, headers: String, body: Buffer, timeoutMs: Int, secure: Int, port: Int): Promise<Any>
+@rename('hexaPoolHttpStatus_')
+declare fun hexaPoolHttpStatus(promise: Any): Int
+@rename('hexaPoolHttpStage_')
+declare fun hexaPoolHttpStage(promise: Any): Int
+@rename('hexaPoolHttpHeaders_')
+declare fun hexaPoolHttpHeaders(promise: Any): String
+
+async fun poolHttpSingle(method: String, u: HttpUrl, headerText: String, body: Buffer?, timeoutMs: Int, result: HttpResult): Bool {
+	var bodyBuf: Buffer = Buffer.alloc(0)
+
+	if body != null {
+		if let b = body { bodyBuf = b }
+	}
+	let p = hexaPoolHttpCached(method, u.host, u.path, headerText, bodyBuf, timeoutMs, u.secure ? 1 : 0, u.port)
+	await p
+	let err = hexaPoolResultError(p)
+
+	if err != 0 {
+		let stage = hexaPoolHttpStage(p)
+
+		if stage == 1 {
+			result.error = 'WinHttpOpen failed'
+		} else if stage == 2 {
+			result.error = 'WinHttpConnect failed: ' + u.host
+		} else if stage == 3 {
+			result.error = 'WinHttpOpenRequest failed: ' + u.path
+		} else if stage == 4 {
+			result.error = 'WinHttpSendRequest failed'
+		} else if stage == 5 {
+			result.error = 'WinHttpReceiveResponse failed'
+		} else {
+			result.error = 'WinHttp failed (win32 ' + err + ')'
+		}
+		hexaPoolReleaseJob(p)
+		return false
+	}
+	result.status = hexaPoolHttpStatus(p)
+	result.headersText = hexaPoolHttpHeaders(p)
+	let len = hexaPoolResultLen(p)
+	let ptr = hexaPoolTakeResult(p)
+	result.body = bufferFromRawOwned(ptr, len)
+	hexaPoolReleaseJob(p)
+	return true
+}
+
+async fun poolHttpRequestText(method: String, url: String, headerText: String, body: Buffer?, timeoutMs: Int): HttpResult {
+	let result = HttpResult()
+	var currentUrl = url
+	var currentMethod = method
+	var currentBody = body
+	var redirects = 0
+
+	while redirects <= 5 {
+		let parsed = httpSplitUrl(currentUrl)
+
+		if parsed == null {
+			result.error = 'unsupported URL: ' + currentUrl
+			return result
+		}
+
+		if let u = parsed {
+			let ok = await poolHttpSingle(currentMethod, u, headerText, currentBody, timeoutMs, result)
+
+			if ok {
+				if result.status == 301 or result.status == 302 or result.status == 303 or result.status == 307 or result.status == 308 {
+					let loc = httpLocationOf(result.headersText)
+
+					if loc.length > 0 {
+						currentUrl = httpJoinRedirect(u, loc)
+						redirects++
+
+						if result.status == 303 or ((result.status == 301 or result.status == 302) and currentMethod == 'POST') {
+							currentMethod = 'GET'
+							currentBody = null
+						}
+						continue
+					}
+				}
+				return result
+			}
+			redirects++
+		}
+	}
+	result.error = 'too many redirects: ' + url
+	return result
+}
+
+async fun poolHttpRequest(method: String, url: String, headers: Any?, body: Buffer?, timeoutMs: Int): HttpResult {
+	return await poolHttpRequestText(method, url, httpHeadersToString(headers), body, timeoutMs)
+}
+
+// Node-shape delivery for HttpClientRequest.end() under threadPool:
+// headersText is already stringified (httpDoRequest / setHeader), so it
+// goes to the worker verbatim — which also fixes setHeader() being
+// dropped by the sync path's re-stringification.
+async fun poolHttpDeliver(req: HttpClientRequest, method: String, url: String, headerText: String, bodyBuf: Buffer?): Void {
+	let result = await poolHttpRequestText(method, url, headerText, bodyBuf, 30000)
+
+	if result.error != null or result.status == 0 {
+		if let e = result.error {
+			for l in req.errorListeners { l(Error(e)) }
+		}
+		return
+	}
+	let incoming = HttpIncoming()
+	incoming.statusCode = result.status
+	incoming.headersText = result.headersText
+
+	if req.responseCallback != null {
+		if let cb = req.responseCallback {
+			try { cb(incoming) } catch e Error { }
+		}
+	}
+	incoming.deliverBody(result.body)
+}
+#end
 // Incoming message (Node shape): statusCode + data/end events.
 class HttpIncoming {
 	var statusCode: Int = 0
@@ -1431,6 +1695,10 @@ class HttpClientRequest {
 		if data != null { write(data) }
 		var bodyBuf: Buffer? = null
 		if bodyChunks.length > 0 { bodyBuf = Buffer.concat(bodyChunks) }
+#if threadPool
+		poolHttpDeliver(this, method, url, headersText, bodyBuf)
+		return
+#end
 		let result = httpRequestRaw(method, url, headersText, bodyBuf, 30000)
 
 		if result.error != null or result.status == 0 {
