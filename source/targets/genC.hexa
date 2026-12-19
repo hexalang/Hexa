@@ -6863,26 +6863,32 @@ class GenCxx {
 		}
 
 		if fromType == project.typer.typeInt64 {
+		if NiceType.isBuiltin(fromType, NiceBuiltin.Int64) {
 			return 'Any_boxInt_(' + string + ')'
 		}
 
 		if fromType == project.typer.typeUInt8 or fromType == project.typer.typeUInt16 or fromType == project.typer.typeUInt32 {
+		if NiceType.isBuiltin(fromType, NiceBuiltin.UInt8) or NiceType.isBuiltin(fromType, NiceBuiltin.UInt16) or NiceType.isBuiltin(fromType, NiceBuiltin.UInt32) {
 			return 'Any_boxInt_(' + string + ')'
 		}
 
 		if fromType == project.typer.typeUInt64 {
+		if NiceType.isBuiltin(fromType, NiceBuiltin.UInt64) {
 			return 'Any_boxInt_((int64_t)(' + string + '))'
 		}
 
 		if fromType == project.typer.typeFloat {
+		if NiceType.isBuiltin(fromType, NiceBuiltin.Float) {
 			return 'Any_boxFloat_(' + string + ')'
 		}
 
 		if fromType == project.typer.typeFloat32 {
+		if NiceType.isBuiltin(fromType, NiceBuiltin.Float32) {
 			return 'Any_boxFloat_((double)(' + string + '))'
 		}
 
 		if fromType == project.typer.typeNumber {
+		if NiceType.isBuiltin(fromType, NiceBuiltin.Number) {
 			return 'Any_boxFloat_(' + string + ')'
 		}
 
@@ -6976,12 +6982,169 @@ class GenCxx {
 	fun anyToStructStr(string: String, names: [String], fieldTypes: [Type]): String {
 		let sname = omitPointer(stringifyType(Type.Struct(names, fieldTypes)))
 		let fn = 'Any_toStruct_' + sname
+	fun printNullableToValueConverter(string: String, fromValue: NiceType, to: NiceType): String {
+	}
+
+	fun anyUnboxFloatOperand(text: String): String {
+		if let inner = this.unwrapSelfBoxText(text) {
+			return '(' + inner + ')'
+		}
+		return 'Any_unboxFloat_((Any_*)(size_t)(' + text + '))'
+	}
+
+	fun stripAnyCastWrapper(t0: String): String? {
+		let t = t0.trim()
+		let cands = ['(Any_*)(size_t)(', '(struct Any_ *)(size_t)(', '(struct Any_ *) (size_t) (', '(struct Any_ *)(', '(struct Any_ *) (', '(Any_*)(']
+
+		if not t.endsWith(')') {
+			return null
+		}
+
+		for p in cands {
+			if t.startsWith(p) {
+				let inner = t.substring(p.length, t.length - 1).trim()
+
+				if this.isBalancedText(inner) {
+					return inner
+				}
+			}
+		}
+		return null
+	}
+
+	fun isBalancedText(t: String): Bool {
+		var depth = 0
+		var i = 0
+
+		while i < t.length {
+			let c = t.charCodeAt(i) ?? -1
+
+			if c == 40 { depth++ }
+			else if c == 41 {
+				depth--
+
+				if depth < 0 { return false }
+			}
+			i++
+		}
+		return depth == 0
+	}
+
+	fun stripTextWrapper(t0: String): String? {
+		let t = t0.trim()
+
+		if t.startsWith('(') and t.endsWith(')') {
+			let inner = t.substring(1, t.length - 1).trim()
+
+			if this.isBalancedText(inner) {
+				return inner
+			}
+		}
+		return this.stripAnyCastWrapper(t)
+	}
+
+	fun unwrapSelfBoxText(text: String): String? {
+		var t = text
+		var hops = 0
+
+		while hops < 4 {
+			hops++
+
+			if t.startsWith('Any_boxFloat_(') or t.startsWith('Any_boxInt_(') {
+				break
+			}
+
+			if let inner = this.stripTextWrapper(t) {
+				t = inner
+			} else {
+				break
+			}
+		}
+
+		var prefix = ''
+
+		if t.startsWith('Any_boxFloat_(') {
+			prefix = 'Any_boxFloat_('
+		} else if t.startsWith('Any_boxInt_(') {
+			prefix = 'Any_boxInt_('
+		} else {
+			return null
+		}
+
+		if not t.endsWith(')') {
+			return null
+		}
+		let inner = t.substring(prefix.length, t.length - 1)
+
+		if not this.isBalancedText(inner) {
+			return null
+		}
+		return inner
+	}
+
+	fun bagMaterializableClass(to: NiceType?): String? {
+		var inner: NiceType? = to
+
+		switch inner {
+			case Nullable(i1): inner = i1
+			case Unknown(i2): inner = i2
+			case UnknownNullable(i3): inner = i3
+			case _:
+		}
+
+		if let target = inner {
+			var kind: NiceClass? = null
+
+			switch target {
+				case ClassInstance(k1, _): kind = k1
+				case Class(k2): kind = k2
+				case _:
+			}
+
+			if let k = kind {
+				if k.nameless or k.headerless or k.isInterface or k.isTypeAlias or k.struct or k.union or k.byValue or k.external or k.template {
+					return null
+				}
+
+				if k.builtin != NiceBuiltin.None {
+					return null
+				}
+
+				if k.extend != null {
+					return null
+				}
+
+				if k.api != ClassBinaryInterface.Normal {
+					return null
+				}
+
+				if k.name == null or k.name.length == 0 {
+					return null
+				}
+
+				if not this.isRcSlotType(target) {
+					return null
+				}
+
+				return k.name
+			}
+		}
+		return null
+	}
 
 		if anyToStructNames.get(fn) == null {
 			anyToStructNames.set(fn, names)
 			anyToStructTypes.set(fn, fieldTypes)
+	fun rawSlotValueText(v: Expression, claimedElem: NiceType?): String {
+		switch v {
+			case Null:
+				if claimedElem != null {
+					return printTypeConverter(printExpression(v), valueType(v), claimedElem)
+				}
+			case _:
 		}
 		return fn + '(' + string + ')'
+		return printExpression(v)
 	}
 
 	/// F10: emit the registered `Any` -> inline-struct helpers (#6: DYNAMIC
@@ -6995,6 +7158,9 @@ class GenCxx {
 	fun printAnyToStruct(): String {
 		if anyToStructNames.keys().length == 0 {
 			return ''
+	fun printTypeConverter(string: String, fromValue: NiceType, to: NiceType): String {
+		if string.startsWith('(_$fok') and stringifyType(to) == 'Any_*' {
+			return string
 		}
 		let lb = String.fromCharCode(123)
 		let rb = String.fromCharCode(125)
@@ -7003,6 +7169,8 @@ class GenCxx {
 
 		for k in anyToStructNames.keys() {
 			keys.push(k)
+		if (not NiceType.isBuiltin(fromValue, NiceBuiltin.Any)) and string.startsWith('(_$fok') and stringifyType(to) != 'Any_*' {
+			return printTypeConverter(string, project.typeAny, to)
 		}
 		var r = ''
 
@@ -7010,6 +7178,14 @@ class GenCxx {
 			let fn = keys[i]
 			let sname = fn.substring(13, fn.length)
 			r += 'static ' + sname + '* ' + fn + '(Any_* v_);' + nl
+		if string.startsWith('Any_dynGet_') or string.startsWith('Any_indexGet_') or string.startsWith('Any_add_') {
+			if stringifyType(to) == 'Any_*' {
+				return string
+			}
+
+			if (not NiceType.isBuiltin(fromValue, NiceBuiltin.Any)) {
+				return printTypeConverter(string, project.typeAny, to)
+			}
 		}
 
 		for i in keys.length {
@@ -7042,6 +7218,9 @@ class GenCxx {
 					case _:
 				}
 				var val = ''
+		if NiceType.equals(fromValue, to) {
+			return string
+		}
 
 				if isFatValueType(fieldT) {
 					// Struct fat fields are thin single values — unbox the
@@ -7053,6 +7232,7 @@ class GenCxx {
 							val = printTypeConverter(anyV, project.typer.typeAny, fieldT)
 						case _:
 					}
+		let toShapeBox = stringifyType(to)
 
 					if val == '' {
 						if ftS.endsWith('*') {
@@ -7063,6 +7243,9 @@ class GenCxx {
 					}
 				}
 				r += ' s_->' + names[j] + '_ = ' + val + ';' + nl
+		if toShapeBox == 'double' or toShapeBox == 'float' {
+			if let inner = this.unwrapSelfBoxText(string) {
+				return '(' + toShapeBox + ')(' + inner + ')'
 			}
 			r += ' return s_;' + nl + rb + nl
 		}
@@ -7077,6 +7260,10 @@ class GenCxx {
 		if fromValue == to {
 	fun printTypeConverter(string: String, fromValue: NiceType, to: NiceType): String {
 			return string
+		if toShapeBox == 'int32_t' or toShapeBox == 'int64_t' {
+			if let inner = this.unwrapSelfBoxText(string) {
+				return '(' + toShapeBox + ')(' + inner + ')'
+			}
 		}
 
 		// `Void`-typed values (fire-and-forget calls, `async` bodies without
@@ -7085,6 +7272,8 @@ class GenCxx {
 		// NOTE `to == Void` (e.g. `return;`) prints the bare call instead
 		if fromValue == project.typer.typeVoid {
 			if to == project.typer.typeVoid {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Void) {
+			if NiceType.isBuiltin(to, NiceBuiltin.Void) {
 				return string
 			}
 
@@ -7130,6 +7319,7 @@ class GenCxx {
 				let lb2 = String.fromCharCode(123)
 				let rb2 = String.fromCharCode(125)
 				metaBlock.push('for (int32_t ' + idx + ' = 0; ' + idx + ' < ' + src + '->length_; ' + idx + '++) ' + lb2 + ' ' + body + ' ' + rb2)
+				convSrcTemp = src
 				return dst
 			}
 		}
@@ -7142,6 +7332,7 @@ class GenCxx {
 		switch fromValue {
 			case UnknownNullable(handle):
 				if handle.value == null {
+				if handle == null {
 					dynamicSource = false
 				}
 			case _:
@@ -7155,6 +7346,7 @@ class GenCxx {
 		}
 
 		if isDynamic(fromValue) or fromValue == project.typer.typeAny {
+		if isDynamic(fromValue) or NiceType.isBuiltin(fromValue, NiceBuiltin.Any) {
 			switch toStructType {
 				case Struct(_, _):
 					return '(struct Any_ *) (size_t) (' + string + ')'
@@ -7162,37 +7354,55 @@ class GenCxx {
 			}
 		}
 
+		let unboxArg = this.unboxBorrowGuard(string, to)
+
 		if dynamicSource {
 			if to == project.typer.typeBool {
 				return 'Any_toBool_(' + string + ')'
+			if NiceType.isBuiltin(to, NiceBuiltin.Bool) {
+				return 'Any_toBool_(' + unboxArg + ')'
 			}
 
 			if to == project.typer.typeInt or to == project.typer.typeInt8 or to == project.typer.typeInt16 or to == project.typer.typeInt32 {
 				return 'Any_unboxInt_(' + string + ') '
+			if NiceType.isBuiltin(to, NiceBuiltin.Int) or NiceType.isBuiltin(to, NiceBuiltin.Int8) or NiceType.isBuiltin(to, NiceBuiltin.Int16) or NiceType.isBuiltin(to, NiceBuiltin.Int32) {
+				return 'Any_unboxInt_(' + unboxArg + ') '
 			}
 
 			if to == project.typer.typeUInt8 or to == project.typer.typeUInt16 or to == project.typer.typeUInt32 {
 				return '((uint32_t)(Any_unboxInt_(' + string + '))) '
+			if NiceType.isBuiltin(to, NiceBuiltin.UInt8) or NiceType.isBuiltin(to, NiceBuiltin.UInt16) or NiceType.isBuiltin(to, NiceBuiltin.UInt32) {
+				return '((uint32_t)(Any_unboxInt_(' + unboxArg + '))) '
 			}
 
 			if to == project.typer.typeFloat {
 				return 'Any_unboxFloat_(' + string + ') '
+			if NiceType.isBuiltin(to, NiceBuiltin.Float) {
+				return 'Any_unboxFloat_(' + unboxArg + ') '
 			}
 
 			if to == project.typer.typeNumber {
 				return 'Any_unboxFloat_(' + string + ') '
+			if NiceType.isBuiltin(to, NiceBuiltin.Number) {
+				return 'Any_unboxFloat_(' + unboxArg + ') '
 			}
 
 			if to == project.typer.typeFloat32 {
 				return '((float)(Any_unboxFloat_(' + string + '))) '
+			if NiceType.isBuiltin(to, NiceBuiltin.Float32) {
+				return '((float)(Any_unboxFloat_(' + unboxArg + '))) '
 			}
 
 			if to == project.typer.typeInt64 {
 				return 'Any_unboxInt64_(' + string + ') '
+			if NiceType.isBuiltin(to, NiceBuiltin.Int64) {
+				return 'Any_unboxInt64_(' + unboxArg + ') '
 			}
 
 			if to == project.typer.typeUInt64 {
 				return '(uint64_t)(Any_unboxInt64_(' + string + ')) '
+			if NiceType.isBuiltin(to, NiceBuiltin.UInt64) {
+				return '(uint64_t)(Any_unboxInt64_(' + unboxArg + ')) '
 			}
 
 			// S3b: `Any` to fat-typedef unboxes through a `size_t` bridge
@@ -7226,104 +7436,139 @@ class GenCxx {
 			if this.isForeignPointerType(to) {
 				return '(' + stringifyType(to) + ')(int64_t)(Any_unboxInt64_(' + string + ')) '
 			}
+
+			if let bagClass = this.bagMaterializableClass(to) {
+				return bagClass + '_$fromBag_(' + string + ')'
+			}
 		}
 
 		// Integers
 		if fromValue == project.typer.typeUInt16, to == project.typer.typeInt {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.UInt16), NiceType.isBuiltin(to, NiceBuiltin.Int) {
 			return '(int32_t/*!*/)(' + string + ')'
 		}
 
 		// TODO combine all `== project.typer.typeAny` to single `if`
 		if fromValue == project.typer.typeBool, to == project.typer.typeAny {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Bool), NiceType.isBuiltin(to, NiceBuiltin.Any) {
 			return 'Any_fromBool(' + string + ')'
 		}
 
 		if fromValue == project.typer.typeAny, to == project.typer.typeBool {
 			return 'Any_toBool_(' + string + ')'
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Any), NiceType.isBuiltin(to, NiceBuiltin.Bool) {
+			return 'Any_toBool_(' + unboxArg + ')'
 		}
 		// ^ TODO ((==null)?false:_toBool)
 		// != null SHOULD BE DONE ONLY FOR NULLABLE AND Any
 		if fromValue == project.typer.typeAny, to == project.typer.typeInt or fromValue == project.typer.typeAny, to == project.typer.typeInt8 or fromValue == project.typer.typeAny, to == project.typer.typeInt16 or fromValue == project.typer.typeAny, to == project.typer.typeInt32 {
 			return 'Any_unboxInt_(' + string + ')'
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Any), NiceType.isBuiltin(to, NiceBuiltin.Int) or NiceType.isBuiltin(fromValue, NiceBuiltin.Any), NiceType.isBuiltin(to, NiceBuiltin.Int8) or NiceType.isBuiltin(fromValue, NiceBuiltin.Any), NiceType.isBuiltin(to, NiceBuiltin.Int16) or NiceType.isBuiltin(fromValue, NiceBuiltin.Any), NiceType.isBuiltin(to, NiceBuiltin.Int32) {
+			return 'Any_unboxInt_(' + unboxArg + ')'
 		}
 		// ^ TODO ((==null)?0:_toInt) cause 1+null+2=3
 
 		if fromValue == project.typer.typeAny, to == project.typer.typeUInt8 or fromValue == project.typer.typeAny, to == project.typer.typeUInt16 or fromValue == project.typer.typeAny, to == project.typer.typeUInt32 {
 			return '((uint32_t)(Any_unboxInt_(' + string + ')))'
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Any), NiceType.isBuiltin(to, NiceBuiltin.UInt8) or NiceType.isBuiltin(fromValue, NiceBuiltin.Any), NiceType.isBuiltin(to, NiceBuiltin.UInt16) or NiceType.isBuiltin(fromValue, NiceBuiltin.Any), NiceType.isBuiltin(to, NiceBuiltin.UInt32) {
+			return '((uint32_t)(Any_unboxInt_(' + unboxArg + ')))'
 		}
 
 		if fromValue == project.typer.typeAny, to == project.typer.typeFloat {
 			return 'Any_unboxFloat_(' + string + ')'
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Any), NiceType.isBuiltin(to, NiceBuiltin.Float) {
+			return 'Any_unboxFloat_(' + unboxArg + ')'
 		}
 
 		if fromValue == project.typer.typeAny, to == project.typer.typeNumber {
 			return 'Any_unboxFloat_(' + string + ')'
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Any), NiceType.isBuiltin(to, NiceBuiltin.Number) {
+			return 'Any_unboxFloat_(' + unboxArg + ')'
 		}
 		// ^ TODO ((==null)?0.0:_to) cause 1+null+2=3
 
 		if fromValue == project.typer.typeAny, to == project.typer.typeInt64 {
 			return 'Any_unboxInt64_(' + string + ') '
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Any), NiceType.isBuiltin(to, NiceBuiltin.Int64) {
+			return 'Any_unboxInt64_(' + unboxArg + ') '
 		}
 
 		if fromValue == project.typer.typeAny, to == project.typer.typeUInt64 {
 			return '(uint64_t)(Any_unboxInt64_(' + string + ')) '
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Any), NiceType.isBuiltin(to, NiceBuiltin.UInt64) {
+			return '(uint64_t)(Any_unboxInt64_(' + unboxArg + ')) '
 		}
 
 		if fromValue == project.typer.typeAny, to == project.typer.typeFloat32 {
 			return '((float)(Any_unboxFloat_(' + string + '))) '
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Any), NiceType.isBuiltin(to, NiceBuiltin.Float32) {
+			return '((float)(Any_unboxFloat_(' + unboxArg + '))) '
 		}
 
 		if fromValue == project.typer.typeInt, to == project.typer.typeString {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Int), NiceType.isBuiltin(to, NiceBuiltin.String) {
 			return 'String_$fromInt32_(' + string + ')'
 		}
 
 		if fromValue == project.typer.typeInt8, to == project.typer.typeString {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Int8), NiceType.isBuiltin(to, NiceBuiltin.String) {
 			return 'String_$fromInt32_(' + string + ')'
 		}
 
 		if fromValue == project.typer.typeUInt8, to == project.typer.typeString {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.UInt8), NiceType.isBuiltin(to, NiceBuiltin.String) {
 			return 'String_$fromInt32_(' + string + ')'
 		}
 
 		if fromValue == project.typer.typeInt16, to == project.typer.typeString {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Int16), NiceType.isBuiltin(to, NiceBuiltin.String) {
 			return 'String_$fromInt32_(' + string + ')'
 		}
 
 		if fromValue == project.typer.typeUInt16, to == project.typer.typeString {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.UInt16), NiceType.isBuiltin(to, NiceBuiltin.String) {
 			return 'String_$fromInt32_(' + string + ')'
 		}
 
 		// 64-bit
 		if fromValue == project.typer.typeUInt32, to == project.typer.typeString {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.UInt32), NiceType.isBuiltin(to, NiceBuiltin.String) {
 			return 'String_$fromUInt64_(' + string + ')'
 		}
 
 		if fromValue == project.typer.typeInt64, to == project.typer.typeString {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Int64), NiceType.isBuiltin(to, NiceBuiltin.String) {
 			return 'String_$fromInt64_(' + string + ')'
 		}
 
 		if fromValue == project.typer.typeUInt64, to == project.typer.typeString {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.UInt64), NiceType.isBuiltin(to, NiceBuiltin.String) {
 			return 'String_$fromUInt64_(' + string + ')'
 		}
 
 		// TODO ^ from Float, etc
 		if fromValue == project.typer.typeBool, to == project.typer.typeString {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Bool), NiceType.isBuiltin(to, NiceBuiltin.String) {
 			return 'String_$fromBool_(' + string + ')'
 		}
 
 		if fromValue == project.typer.typeFloat, to == project.typer.typeString {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Float), NiceType.isBuiltin(to, NiceBuiltin.String) {
 			return 'String_$fromFloat_(' + string + ') '
 		}
 
 		if fromValue == project.typer.typeNumber, to == project.typer.typeString {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Number), NiceType.isBuiltin(to, NiceBuiltin.String) {
 			return 'String_$fromFloat_(' + string + ') '
 		}
 
 		if fromValue == project.typer.typeFloat32, to == project.typer.typeString {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.Float32), NiceType.isBuiltin(to, NiceBuiltin.String) {
 			return 'String_$fromFloat_(' + string + ') '
 		}
 
 		if fromValue == project.typer.typeString {
+		if NiceType.isBuiltin(fromValue, NiceBuiltin.String) {
 			switch to {
 				case ClassInstance(classType, generic):
 					// TODO for strict type check, store all strings like "ConstCharPointer" as constants
@@ -7356,6 +7601,7 @@ class GenCxx {
 			case UnknownNullable(_):
 			case _:
 				if to == project.typer.typeString {
+				if NiceType.isBuiltin(to, NiceBuiltin.String) {
 					let cleanedType = omitPointer(stringifyType(fromValue))
 					// TODO use meta block
 					if cleanedType != 'Any_' {
@@ -7367,13 +7613,14 @@ class GenCxx {
 					// `Any` — unbox through the D7 helper: real strings pass
 					// through, boxed scalars format, everything else keeps
 					// the `"null"` placeholder (status quo ante).
-					return 'Any_unboxString_((struct Any_ *)(size_t)(' + string + ')) '
+					return 'Any_unboxString_((struct Any_ *)(size_t)(' + this.unboxBorrowGuard(string, to) + ')) '
 				}
 		}
 
 		// console.log(to) // , (to as! Any). ConstCharPointer
 
 		if to == project.typer.typeAny {
+		if NiceType.isBuiltin(to, NiceBuiltin.Any) {
 			return printToAnyConverter(string, fromValue)
 		}
 
@@ -7390,12 +7637,14 @@ class GenCxx {
 		switch to {
 			case Nullable(toNull):
 				if toNull == project.typer.typeAny {
+				if NiceType.isBuiltin(toNull, NiceBuiltin.Any) {
 					return printToAnyConverter(string, fromValue)
 				}
 			case _:
 		}
 
 		if fromValue != to {
+		if not NiceType.equals(fromValue, to) {
 			// TODO in future reformat into `case N(A),N(B)|A,B if (A==B):` etc complex nested combined patterns
 			// TODO what if use `E.nullable` instead of `Null(E)`? meh than T1 != T2 would be broken?
 			switch to {
@@ -7404,43 +7653,115 @@ class GenCxx {
 						case Nullable(fromNull):
 							// `var x: T? = T?`
 							if toNull == fromNull {
+							if NiceType.equals(toNull, fromNull) {
 								return string
 							}
 
 							if to == project.typer.typeNullUInt64 {
 								return 'toNull$UInt64((uint64_t)(' + string + '))'
+							if NiceType.isNullableOf(to, NiceBuiltin.UInt64) {
+								return 'Null$UInt64\{(uint64_t) (' + string + '), 1\}'
 							}
 
 							// `var x: A? = B?` unsafe conversion
 							// TODO `(Int?) as! (Float?)` should not be bit-cast (how C does `(double)(int)123`?)
 							return '(/*A? = B?*/' + stringifyType(to) + ')(' + string + ')'
 						case _:
+							if dynamicSource or NiceType.isBuiltin(fromValue, NiceBuiltin.Any) {
+								var anScalar = NiceType.isBuiltin(toNull, NiceBuiltin.Int) or NiceType.isBuiltin(toNull, NiceBuiltin.Int32) or NiceType.isBuiltin(toNull, NiceBuiltin.Int8) or NiceType.isBuiltin(toNull, NiceBuiltin.Int16) or NiceType.isBuiltin(toNull, NiceBuiltin.UInt8) or NiceType.isBuiltin(toNull, NiceBuiltin.UInt16) or NiceType.isBuiltin(toNull, NiceBuiltin.UInt32) or NiceType.isBuiltin(toNull, NiceBuiltin.Int64) or NiceType.isBuiltin(toNull, NiceBuiltin.UInt64) or NiceType.isBuiltin(toNull, NiceBuiltin.Float) or NiceType.isBuiltin(toNull, NiceBuiltin.Number) or NiceType.isBuiltin(toNull, NiceBuiltin.Float32) or NiceType.isBuiltin(toNull, NiceBuiltin.Bool)
+
+								if anScalar {
+									var anSrc = this.unboxBorrowGuard(string, toNull)
+
+									if anSrc == string, not noMetaHoist {
+										let anTid = tempId++
+										anSrc = '_$an' + anTid
+										metaBlock.push('Any_* ' + anSrc + ' = (Any_ *) (size_t) (' + string + ')')
+									}
+									let anNull = '((Any_ *) (size_t) (' + anSrc + ') == nullptr || (Any_ *) (size_t) (' + anSrc + ') == (Any_ *) (&HexaNone_))'
+
+									if NiceType.isBuiltin(toNull, NiceBuiltin.Int) or NiceType.isBuiltin(toNull, NiceBuiltin.Int32) {
+										return '(' + anNull + ' ? int32_t$null : ((int32_t$) (Any_unboxInt_(' + anSrc + '))))'
+									}
+
+									if NiceType.isBuiltin(toNull, NiceBuiltin.Int8) {
+										return '(' + anNull + ' ? int8_t$null : ((int8_t$) (Any_unboxInt_(' + anSrc + '))))'
+									}
+
+									if NiceType.isBuiltin(toNull, NiceBuiltin.Int16) {
+										return '(' + anNull + ' ? int16_t$null : ((int16_t$) (Any_unboxInt_(' + anSrc + '))))'
+									}
+
+									if NiceType.isBuiltin(toNull, NiceBuiltin.UInt8) {
+										return '(' + anNull + ' ? uint8_t$null : ((uint8_t$) (Any_unboxInt_(' + anSrc + '))))'
+									}
+
+									if NiceType.isBuiltin(toNull, NiceBuiltin.UInt16) {
+										return '(' + anNull + ' ? uint16_t$null : ((uint16_t$) (Any_unboxInt_(' + anSrc + '))))'
+									}
+
+									if NiceType.isBuiltin(toNull, NiceBuiltin.UInt32) {
+										return '(' + anNull + ' ? uint32_t$null : ((uint32_t$) (Any_unboxInt_(' + anSrc + '))))'
+									}
+
+									if NiceType.isBuiltin(toNull, NiceBuiltin.Int64) {
+										return '(' + anNull + ' ? Null$Int64\{0, 0\} : Null$Int64\{Any_unboxInt64_(' + anSrc + '), 1\})'
+									}
+
+									if NiceType.isBuiltin(toNull, NiceBuiltin.UInt64) {
+										return '(' + anNull + ' ? Null$UInt64\{0, 0\} : Null$UInt64\{(uint64_t) (Any_unboxInt64_(' + anSrc + ')), 1\})'
+									}
+
+									if NiceType.isBuiltin(toNull, NiceBuiltin.Float) or NiceType.isBuiltin(toNull, NiceBuiltin.Number) {
+										return '(' + anNull + ' ? Null$Float64\{0.0, 0\} : Null$Float64\{Any_unboxFloat_(' + anSrc + '), 1\})'
+									}
+
+									if NiceType.isBuiltin(toNull, NiceBuiltin.Float32) {
+										return '(' + anNull + ' ? Null$Float32\{0.0f, 0\} : Null$Float32\{(float) (Any_unboxFloat_(' + anSrc + ')), 1\})'
+									}
+
+									if NiceType.isBuiltin(toNull, NiceBuiltin.Bool) {
+										return '(' + anNull + ' ? (uint8_t) 2 : (uint8_t) (Any_toBool_(' + anSrc + ') ? 1 : 0))'
+									}
+								}
+							}
 							// `var x: T? = T`
 							// TODO do in normalizer ToNullable(v,t1,t2)
 							if toNull == fromValue {
 								if toNull == project.typer.typeInt {
+							if NiceType.equals(toNull, fromValue) {
+								if NiceType.isBuiltin(toNull, NiceBuiltin.Int) {
 									return '((int32_t$)(' + string + '))' // TODO
 								}
 
 								if toNull == project.typer.typeUInt64 {
 									return '(Null$UInt64)\{' + string + ', 1\}'
+								if NiceType.isBuiltin(toNull, NiceBuiltin.UInt64) {
+									return 'Null$UInt64\{' + string + ', 1\}'
 								}
 
 								if toNull == project.typer.typeInt64 {
 									return '(Null$Int64)\{' + string + ', 1\}'
+								if NiceType.isBuiltin(toNull, NiceBuiltin.Int64) {
+									return 'Null$Int64\{' + string + ', 1\}'
 								}
 
 								if toNull == project.typer.typeFloat {
 									// TODO isn't it `Null$Float64`?
 									return '(Null$Float)\{' + string + ', 1\}'
+								if NiceType.isBuiltin(toNull, NiceBuiltin.Float) {
+									return 'Null$Float64\{' + string + ', 1\}'
 								}
 
 								if toNull == project.typer.typeNumber {
+								if NiceType.isBuiltin(toNull, NiceBuiltin.Number) {
 									return 'Null$Float64\{' + string + ', 1\}'
 								}
 
 								if toNull == project.typer.typeFloat32 {
 									return '(Null$Float32)\{' + string + ', 1\}'
+								if NiceType.isBuiltin(toNull, NiceBuiltin.Float32) {
+									return 'Null$Float32\{' + string + ', 1\}'
 								}
 
 								// TODO more (un)wrapping cases for basic types where needed
@@ -7453,50 +7774,67 @@ class GenCxx {
 								// Essentially just `null`
 								case UnknownNullable(value): if value.value == null {
 										if toNull == project.typer.typeInt or toNull == project.typer.typeInt32 {
+								case UnknownNullable(value): if value == null {
+										if NiceType.isBuiltin(toNull, NiceBuiltin.Int) or NiceType.isBuiltin(toNull, NiceBuiltin.Int32) {
 											return 'int32_t$null'
 										}
 										// TODO null float etc as struct for now
 										if toNull == project.typer.typeUInt32 {
+										if NiceType.isBuiltin(toNull, NiceBuiltin.UInt32) {
 											return 'uint32_t$null'
 										}
 
 										if toNull == project.typer.typeInt16 {
+										if NiceType.isBuiltin(toNull, NiceBuiltin.Int16) {
 											return 'int16_t$null'
 										}
 
 										if toNull == project.typer.typeUInt16 {
+										if NiceType.isBuiltin(toNull, NiceBuiltin.UInt16) {
 											return 'uint16_t$null'
 										}
 
 										if toNull == project.typer.typeInt8 {
+										if NiceType.isBuiltin(toNull, NiceBuiltin.Int8) {
 											return 'int8_t$null'
 										}
 
 										if toNull == project.typer.typeUInt8 {
+										if NiceType.isBuiltin(toNull, NiceBuiltin.UInt8) {
 											return 'uint8_t$null'
 										}
 
 										if toNull == project.typer.typeUInt64 {
 											return '(Null$UInt64)\{0, 0\}'
+										if NiceType.isBuiltin(toNull, NiceBuiltin.UInt64) {
+											return 'Null$UInt64\{0, 0\}'
 										}
 
 										if toNull == project.typer.typeInt64 {
 											return '(Null$Int64)\{0, 0\}'
+										if NiceType.isBuiltin(toNull, NiceBuiltin.Int64) {
+											return 'Null$Int64\{0, 0\}'
 										}
 
 										if toNull == project.typer.typeFloat {
 											return '(Null$Float64)\{0.0, 0\}'
+										if NiceType.isBuiltin(toNull, NiceBuiltin.Float) {
+											return 'Null$Float64\{0.0, 0\}'
 										}
 
 										if toNull == project.typer.typeNumber {
+										if NiceType.isBuiltin(toNull, NiceBuiltin.Number) {
 											return 'Null$Float64\{0.0, 0\}'
 										}
 
 										if toNull == project.typer.typeFloat32 {
 											return '(Null$Float32)\{0.0f, 0\}'
+										if NiceType.isBuiltin(toNull, NiceBuiltin.Float32) {
+											return 'Null$Float32\{0.0f, 0\}'
 										}
 
 										if toNull == project.typer.typeBool {
+										if NiceType.isBuiltin(toNull, NiceBuiltin.Bool) {
 											return '/*Bool.null*/(uint8_t)2'
 										}
 
@@ -7539,18 +7877,26 @@ class GenCxx {
 							// `var x: T = T?` used in `if let`
 							if to == fromNull {
 								if fromNull == project.typer.typeInt {
+							if NiceType.equals(to, fromNull) {
+								if NiceType.isBuiltin(fromNull, NiceBuiltin.Int) {
 									return '(int32_t)(' + string + ')' // Should truncate
 									// TODO Example `return string + '.value_'`
 								}
 
 								if
 									(fromValue == project.typer.typeNullUInt64 and to == project.typer.typeUInt64)
+									(NiceType.isNullableOf(fromValue, NiceBuiltin.Int64) and NiceType.isBuiltin(to, NiceBuiltin.Int64))
+									or
+									(NiceType.isNullableOf(fromValue, NiceBuiltin.UInt64) and NiceType.isBuiltin(to, NiceBuiltin.UInt64))
 									or
 									(fromValue == project.typer.typeNullFloat and to == project.typer.typeFloat)
+									(NiceType.isNullableOf(fromValue, NiceBuiltin.Float) and NiceType.isBuiltin(to, NiceBuiltin.Float))
 									or
 									(fromValue == project.typer.typeNullNumber and to == project.typer.typeNumber)
+									(NiceType.isNullableOf(fromValue, NiceBuiltin.Number) and NiceType.isBuiltin(to, NiceBuiltin.Number))
 									or
 									(fromValue == project.typer.typeNullFloat32 and to == project.typer.typeFloat32)
+									(NiceType.isNullableOf(fromValue, NiceBuiltin.Float32) and NiceType.isBuiltin(to, NiceBuiltin.Float32))
 								{
 									return string + '.value_'
 									// NOTE no need to validate `has_` cause `null => has_ == 0 and value == 0`
@@ -7560,22 +7906,27 @@ class GenCxx {
 							}
 
 							if fromNull == project.typer.typeInt, to == project.typer.typeString {
+							if NiceType.isBuiltin(fromNull, NiceBuiltin.Int), NiceType.isBuiltin(to, NiceBuiltin.String) {
 								return 'String_$fromNullableInt32_(' + string + ')'
 							}
 
 							if fromNull == project.typer.typeBool, to == project.typer.typeString {
+							if NiceType.isBuiltin(fromNull, NiceBuiltin.Bool), NiceType.isBuiltin(to, NiceBuiltin.String) {
 								return 'String_$fromBool_(' + string + ')'
 							}
 
 							if fromNull == project.typer.typeFloat, to == project.typer.typeString {
+							if NiceType.isBuiltin(fromNull, NiceBuiltin.Float), NiceType.isBuiltin(to, NiceBuiltin.String) {
 								return 'String_$fromFloat_(' + string + '.value_)'
 							}
 
 							if fromNull == project.typer.typeNumber, to == project.typer.typeString {
+							if NiceType.isBuiltin(fromNull, NiceBuiltin.Number), NiceType.isBuiltin(to, NiceBuiltin.String) {
 								return 'String_$fromFloat_(' + string + '.value_)'
 							}
 
 							if fromNull == project.typer.typeFloat32, to == project.typer.typeString {
+							if NiceType.isBuiltin(fromNull, NiceBuiltin.Float32), NiceType.isBuiltin(to, NiceBuiltin.String) {
 								return 'String_$fromFloat_(' + string + '.value_)'
 							}
 
@@ -7585,6 +7936,7 @@ class GenCxx {
 						case _:
 							// `var x: T = T`
 							if to == fromValue {
+							if NiceType.equals(to, fromValue) {
 								// No cast needed
 								// TODO probably still generate a cast, maybe there's bindings use-case
 								return string
@@ -7595,14 +7947,17 @@ class GenCxx {
 								// Essentially just `null`, not `T?`!
 										if to == project.typer.typeInt or to == project.typer.typeInt32 {
 								case UnknownNullable(value): if value == null {
+										if NiceType.isBuiltin(to, NiceBuiltin.Int) or NiceType.isBuiltin(to, NiceBuiltin.Int32) {
 											return 'int32_t$null'
 										}
 										// TODO null float etc as struct for now
 										if to == project.typer.typeUInt32 {
+										if NiceType.isBuiltin(to, NiceBuiltin.UInt32) {
 											return 'uint32_t$null'
 										}
 
 										if to == project.typer.typeInt16 {
+										if NiceType.isBuiltin(to, NiceBuiltin.Int16) {
 											return 'int16_t$null'
 										}
 
@@ -7611,14 +7966,37 @@ class GenCxx {
 										}
 
 										if to == project.typer.typeInt8 {
+										if NiceType.isBuiltin(to, NiceBuiltin.Int8) {
 											return 'int8_t$null'
 										}
 
 										if to == project.typer.typeUInt8 {
+										if NiceType.isBuiltin(to, NiceBuiltin.UInt8) {
 											return 'uint8_t$null'
+										}
+
+										if NiceType.isBuiltin(to, NiceBuiltin.Float) or NiceType.isBuiltin(to, NiceBuiltin.Number) {
+											return '0.0'
+										}
+
+										if NiceType.isBuiltin(to, NiceBuiltin.Float32) {
+											return '0.0f'
+										}
+
+										if NiceType.isBuiltin(to, NiceBuiltin.Int64) {
+											return '(int64_t)0'
+										}
+
+										if NiceType.isBuiltin(to, NiceBuiltin.UInt64) {
+											return '(uint64_t)0'
+										}
+
+										if NiceType.isBuiltin(to, NiceBuiltin.Bool) {
+											return '(uint8_t)0'
 										}
 										// TODO this `if` should be detected as unreachable (if `to` is `let`)
 										if to == project.typer.typeInt {
+										if NiceType.isBuiltin(to, NiceBuiltin.Int) {
 											return '(int32_t)0'
 										}
 										// '((Null$Int32)(' + string + ')).value_'
@@ -7681,6 +8059,7 @@ class GenCxx {
 
 							// Special case in C++: cast from pointer to smaller type 'uint32_t'
 							if to == project.typer.typeUInt32 {
+							if NiceType.isBuiltin(to, NiceBuiltin.UInt32) {
 								return '(uint32_t)(size_t)(' + string + ')'
 							}
 
@@ -7776,6 +8155,7 @@ class GenCxx {
 					let elemC = stringifyType(elem)
 					localDecls.set('$rest', Type.Rest(elem, false))
 					localDecls.set('$nrest', project.typeInt)
+					localDecls.set('$rest', NiceType.rest(elem, false))
 					results.push('int32_t $nrest_')
 					results.push(elemC + '* $rest_')
 				}
@@ -8033,6 +8413,13 @@ class GenCxx {
 					throw 'Must be @struct to be @byValue'
 				}
 
+				if struct and byValue, renamed == '', generics != null, generics.length > 0 {
+					if generics.length > 1 {
+						return stringifyType(generics[0]) + '[' + NiceType.stringify(generics[1]) + ']'
+					}
+					return stringifyType(generics[0])
+				}
+
 				let native = Decorator.getDecorator(atts, 'rename')
 
 				if let native = native { switch (native.values[0]) {
@@ -8111,6 +8498,9 @@ class GenCxx {
 
 					if let rename = Decorator.getDecorator(atts, 'castTo') {
 						return DataHelper.asStringAttValue(rename, 0)
+				if let sub = enumType.simple {
+					if let cName = enumType.cName {
+						return cName
 					}
 
 					return stringifyType(sub)
@@ -8421,18 +8811,35 @@ class GenCxx {
 					if c.name == n {
 						return false
 					}
+				if c.nameless or c.headerless {
+					return false
 				}
 
 				for n in ['Int', 'Int8', 'Int16', 'Int32', 'Int64', 'UInt8', 'UInt16', 'UInt32', 'UInt64', 'Bool', 'Bool32', 'Bool8', 'Float', 'Float32', 'Number', 'Void', 'BigInt', 'SizeOfPointer', 'SignedSizeOfPointer', 'ClangChar'] {
 					if c.name == n {
 						return false
 					}
-				}
-
-				if c.name.startsWith('Struct_') {
+				if NiceType.isBareClass(c) {
 					return false
 				}
 
+				return true
+			case Class(c):
+				if c == null {
+					return false
+				}
+
+				if c.name.startsWith('Struct_') {
+				if c.nameless or c.headerless {
+					return false
+				}
+
+				if NiceType.isBareClass(c) {
+					return false
+				}
+
+				return true
+			case Struct(_, _):
 				return true
 			case _:
 				return false
@@ -9102,6 +9509,7 @@ class GenCxx {
 				}
 			}
 		}
+
 		return null
 	}
 
@@ -9153,6 +9561,15 @@ class GenCxx {
 		}
 
 		if ['Int', 'Int8', 'Int16', 'Int32', 'Int64', 'UInt8', 'UInt16', 'UInt32', 'UInt64', 'BigInt', 'SizeOfPointer', 'SignedSizeOfPointer', 'ClangChar'].includes(className) {
+		if b == NiceBuiltin.Int or b == NiceBuiltin.Int8 or b == NiceBuiltin.Int16 or b == NiceBuiltin.Int32 or b == NiceBuiltin.Int64 {
+			return 'Any_isInt_(' + any + ')'
+		}
+
+		if b == NiceBuiltin.UInt8 or b == NiceBuiltin.UInt16 or b == NiceBuiltin.UInt32 or b == NiceBuiltin.UInt64 {
+			return 'Any_isInt_(' + any + ')'
+		}
+
+		if b == NiceBuiltin.BigInt or b == NiceBuiltin.SizeOfPointer or b == NiceBuiltin.SignedSizeOfPointer or b == NiceBuiltin.ClangChar {
 			return 'Any_isInt_(' + any + ')'
 		}
 		return null
@@ -9182,6 +9599,7 @@ class GenCxx {
 			case Nullable(inner): t = inner
 			case UnknownNullable(handle):
 				if handle.value != null { t = handle.value }
+				if handle != null { t = handle }
 				else { return null }
 			case _:
 		}
@@ -9905,6 +10323,7 @@ class GenCxx {
 			}
 			v = v * 10 + (c - 48)
 
+			if v > 70000 {
 				return false
 			}
 			i = i + 1
@@ -9967,6 +10386,7 @@ class GenCxx {
 		}
 		return isHeapMintText(t)
 	}
+
 	fun mintGuardAnyText(text: String): String {
 		if noMetaHoist or not isHeapMintTextDeep(text) {
 			return text
@@ -10407,27 +10827,7 @@ class GenCxx {
 	/// emitted from `reflectPost` (typed Nice nodes ARC can see, no raw
 	/// `HEXA_NEW(sizeof(...))` strings here). Blocked on encoding generic
 	/// `sizeOf<T>()` calls in Nice IR — needs a normalizer probe first.
-	fun printStructObject(names: [String], fieldTypes: [Type], onames: [String], oels: [Expression]): String {
-		let sname = omitPointer(stringifyType(Type.Struct(names, fieldTypes)))
-		let tid = tempId++
-		let tmp = '_$struct\(tid)'
-		metaBlock.push(sname + '* ' + tmp + ' = (' + sname + '*)(HEXA_RAW_NEW(sizeof(' + sname + ')))')
-		pushOmittedFieldFill(tmp, names, fieldTypes, onames)
-
-		for i in names.length {
-			for k in onames.length {
-				if onames[k] == names[i] {
-					metaBlock.push(tmp + '->' + names[i] + '_ = ' + printStructFieldValue(fieldTypes[i], oels[k]))
-
-					// Borrowed source: the struct literal owns its own reference
-					// (see retainLiteralField).
-					if isBorrowedValue(oels[k]) {
-						metaBlock.push(retainLiteralField(tmp + '->' + names[i] + '_', fieldTypes[i]))
-					}
-				}
-			}
-		}
-		return tmp
+	fun printStructObject(names: [String], fieldTypes: [NiceType], onames: [String], oels: [Expression]): String {
 		return printAnyObjectLit(onames, oels)
 	}
 
@@ -11538,18 +11938,33 @@ class GenCxx {
 						let op2 = op == Token.Unequal? '!=' : '=='
 
 						if isIntCTypeName(aName), isIntCTypeName(bName) {
-							return '((int64_t)(' + printExpression(a) + ') ' + op2 + ' (int64_t)(' + printExpression(b) + '))'
+							let cmp = '((int64_t)(' + printExpression(a) + ') ' + op2 + ' (int64_t)(' + printExpression(b) + '))'
+
+							if stringifyType(getType(e)) == 'Any_*' {
+								return boxBinopResult(cmp, op, aName, bName)
+							}
+							return cmp
 						}
 
 						if isFloatCTypeName(aName) {
 							if isIntCTypeName(bName) or isFloatCTypeName(bName) {
-								return '((double)(' + printExpression(a) + ') ' + op2 + ' (double)(' + printExpression(b) + '))'
+								let cmp = '((double)(' + printExpression(a) + ') ' + op2 + ' (double)(' + printExpression(b) + '))'
+
+								if stringifyType(getType(e)) == 'Any_*' {
+									return boxBinopResult(cmp, op, aName, bName)
+								}
+								return cmp
 							}
 						}
 
 						if isFloatCTypeName(bName) {
 							if isIntCTypeName(aName) or isFloatCTypeName(aName) {
-								return '((double)(' + printExpression(a) + ') ' + op2 + ' (double)(' + printExpression(b) + '))'
+								let cmp = '((double)(' + printExpression(a) + ') ' + op2 + ' (double)(' + printExpression(b) + '))'
+
+								if stringifyType(getType(e)) == 'Any_*' {
+									return boxBinopResult(cmp, op, aName, bName)
+								}
+								return cmp
 							}
 						}
 						var boxedA: String? = null
@@ -11622,7 +12037,12 @@ class GenCxx {
 							let ba = mintGuardAnyText(boxedA ?? printToAnyConverter(printExpression(a), binopFromType(a)))
 							let bb = mintGuardAnyText(boxedB ?? printToAnyConverter(printExpression(b), binopFromType(b)))
 							let eqCall = 'Any_equals_(' + ba + ', ' + bb + ')'
-							return op2 == '!=' ? '(!' + eqCall + ')' : eqCall
+							let eqText = op2 == '!=' ? '(!' + eqCall + ')' : eqCall
+
+							if stringifyType(getType(e)) == 'Any_*' {
+								return boxBinopResult(eqText, op, aName, bName)
+							}
+							return eqText
 						}
 
 						let fa = boxedA ?? printToAnyConverter(printExpression(a), binopFromType(a))
@@ -11657,7 +12077,7 @@ class GenCxx {
 					}
 
 					if cShape(b) == 'String_*' {
-						return 'String_$combine_(' + printTypeConverter(printExpression(a), valueType(a), project.typer.typeString) + ', ' + printExpression(b) + ')'
+						return 'String_$combine_(' + printTypeConverter(printExpression(a), valueType(a), project.typeString) + ', ' + printExpression(b) + ')'
 					}
 
 					if cShape(a) == 'Any_*' and cShape(b) == 'Any_*' {
@@ -11739,8 +12159,8 @@ class GenCxx {
 							// types are coerced, e.g. an `Any` field that prints as
 							// `String_*`/`int32_t`) — the `(size_t)` bridge accepts
 							// every shape and round-trips pointers bit-identically.
-							let fa = aSide == 'Any_*' ? 'Any_unboxFloat_((Any_*)(size_t)(' + printExpression(a) + '))' : '(double)(' + printExpression(a) + ')'
-							let fb = bSide == 'Any_*' ? 'Any_unboxFloat_((Any_*)(size_t)(' + printExpression(b) + '))' : '(double)(' + printExpression(b) + ')'
+							let fa = aSide == 'Any_*' ? this.anyUnboxFloatOperand(printExpression(a)) : '(double)(' + printExpression(a) + ')'
+							let fb = bSide == 'Any_*' ? this.anyUnboxFloatOperand(printExpression(b)) : '(double)(' + printExpression(b) + ')'
 							var numRaw = '(' + fa + ' ' + token + ' ' + fb + ')'
 
 							// `%` is integer-only in C
@@ -11819,7 +12239,12 @@ class GenCxx {
 						let eqA = aSide == 'Any_*' ? '(struct Any_ *)(size_t)(' + printExpression(a) + ')' : mintGuardAnyText(printToAnyConverter(printExpression(a), valueType(a)))
 						let eqB = bSide == 'Any_*' ? '(struct Any_ *)(size_t)(' + printExpression(b) + ')' : mintGuardAnyText(printToAnyConverter(printExpression(b), valueType(b)))
 						let eqCall = 'Any_equals_(' + eqA + ', ' + eqB + ')'
-						return op == Token.Equal ? eqCall : '(!' + eqCall + ')'
+						let eqText = op == Token.Equal ? eqCall : '(!' + eqCall + ')'
+
+						if resultSide == 'Any_*' {
+							return boxBinopResult(eqText, op, aSide, bSide)
+						}
+						return eqText
 					}
 				}
 
@@ -11855,7 +12280,7 @@ class GenCxx {
 					// Dynamic result over a typed C value — box it back so
 					// the C shape matches the `Any_*` Nice type
 					if resultSide == 'Any_*' {
-						return printToAnyConverter(raw, valueType(b))
+						return boxBinopResult(raw, op, aSide, bSide)
 					}
 
 					return raw
@@ -11865,7 +12290,7 @@ class GenCxx {
 					let raw = printExpression(a) + ' ' + token + ' ' + castOperand(aSide, printExpression(b))
 
 					if resultSide == 'Any_*' {
-						return printToAnyConverter(raw, valueType(a))
+						return boxBinopResult(raw, op, aSide, bSide)
 					}
 
 					return raw
@@ -11876,7 +12301,7 @@ class GenCxx {
 				// Typed operands but a dynamic result type (e.g. erased
 				// generics) — keep the C shape consistent with the Nice type
 				if resultSide == 'Any_*', aSide != 'void', bSide != 'void' {
-					return printToAnyConverter(raw, valueType(a))
+					return boxBinopResult(raw, op, aSide, bSide)
 				}
 
 				return raw
@@ -11901,32 +12326,9 @@ class GenCxx {
 					}
 
 					if isStrKey {
-						return 'Any_dynGet_((Any_*)(' + printExpression(expr) + '), ' + printExpression(index) + ')'
+						return 'Any_dynGet_((Any_*)(' + dynReadReceiver(this.callReceiverGuard(expr, printExpression(expr))) + '), ' + printExpression(index) + ')'
 					}
 
-					if isPureIsReceiver(expr) {
-						let recvS = printExpression(expr)
-						let idxS = printExpression(index)
-						let direct = 'Any_dynGet_((Any_*)(' + recvS + '), (String_*)(' + idxS + '))'
-						let legacy = printExpression(Expression.Call(
-								Expression.Dot(expr, 'get', null),
-								[index],
-								project.typer.typeAny,
-								CallKind.Function,
-								[]
-							))
-						return '(Any_isObject_((Any_*)(' + recvS + ')) ? ' + direct + ' : ' + legacy + ')'
-					}
-					return printExpression(Expression.Call(
-							Expression.Dot(expr, 'get', null /*TODO*/),
-							[index],
-							project.typer.typeAny,
-							// `Function` kind so the dynamic path prints the
-							// `let_(...)` reflection stub call (F10)
-							CallKind.Function,
-							[]
-						))
-					return 'Any_indexGet_((Any_*)(' + printExpression(expr) + '), (Any_*)(' + printExpression(index) + '))'
 					// Box the key through the normal `Any` funnel: `Int` ->
 					// `Any_boxInt_`, `Float` -> `Any_boxFloat_`, `String_*` ->
 					// direct cast, `Any` -> `size_t` bridge. A raw
@@ -11948,13 +12350,24 @@ class GenCxx {
 								}
 							}
 
-							return printExpression(Expression.Call(
+							let getCallText = printExpression(Expression.Call(
 									Expression.Dot(expr, 'get', null /*TODO*/),
 									[Expression.UnsafeBitCast(index, keyType)],
 									project.typeAny, // TODO this is a reflection access
 									CallKind.VirtualMethod,
 									[]
 								))
+
+							var elemT: NiceType = project.typeAny
+
+							if let g = generic, g.length > 0 {
+								elemT = (classType.name == 'Map' and g.length > 1) ? g[1] : g[0]
+							}
+
+							if NiceType.isBuiltin(elemT, NiceBuiltin.Float) or NiceType.isBuiltin(elemT, NiceBuiltin.Number) or NiceType.isBuiltin(elemT, NiceBuiltin.Float32) or NiceType.isBuiltin(elemT, NiceBuiltin.Int64) or NiceType.isBuiltin(elemT, NiceBuiltin.UInt64) {
+								return printTypeConverter(getCallText, NiceType.Nullable(elemT), getType(e))
+							}
+							return getCallText
 						}
 
 						return printExpression(expr) + '[' + printTypeConverter(printExpression(index), getType(index), project.typeInt) + ']'
@@ -12283,6 +12696,83 @@ class GenCxx {
 				// REDESIGN NOTE (#7, as-is for now): `co_await` goes away
 				// with C++ coroutines (explicit pending-check + pump re-arm).
 			case Await(e):
+				if insideAsyncImpl, fiberAwaitEnabled() {
+					var awaitOperand = e
+
+					switch awaitOperand {
+						case ImplicitCast(inner, _, _):
+							awaitOperand = inner
+						case Parenthesis(inner):
+							awaitOperand = inner
+						case _:
+					}
+					var awaitedAsyncF = getType(awaitOperand)
+					var promiseTF: NiceType? = null
+					switch awaitedAsyncF {
+						case ClassInstance(classType, generic):
+							if classType.name == 'Promise', generic != null, generic.length == 1 {
+								promiseTF = generic[0]
+							}
+						case _:
+					}
+
+					if promiseTF == null, stringifyType(awaitedAsyncF) != 'Any_*' {
+						switch awaitOperand {
+							case Call(callee, _, _, _):
+								switch callee {
+									case Ident(cname, _):
+										buildAsyncReturns()
+
+										if let t = asyncReturns.get(cname) {
+											promiseTF = t
+										}
+									case Dot(recv, mname, _):
+										buildAsyncReturns()
+
+										switch NiceType.unwrapNullable(getType(recv)) {
+											case ClassInstance(classType, _):
+												if let t = asyncReturns.get(classType.name + '_$' + mname) {
+													promiseTF = t
+												}
+											case _:
+										}
+									case _:
+								}
+							case _:
+						}
+					}
+
+					if let t = promiseTF {
+						let baseF = '(hexaAwait_((void*)(' + printExpression(awaitOperand) + ')))'
+
+						if NiceType.isBuiltin(t, NiceBuiltin.Void) {
+							return baseF
+						}
+
+						if NiceType.isBuiltin(t, NiceBuiltin.Int) {
+							return 'Any_unboxInt_(' + baseF + ')'
+						}
+
+						if NiceType.isBuiltin(t, NiceBuiltin.Float) or NiceType.isBuiltin(t, NiceBuiltin.Number) {
+							return 'Any_unboxFloat_(' + baseF + ')'
+						}
+
+						if NiceType.isBuiltin(t, NiceBuiltin.Int64) or NiceType.isBuiltin(t, NiceBuiltin.UInt64) {
+							return 'Any_unboxInt64_(' + baseF + ')'
+						}
+
+						if NiceType.isBuiltin(t, NiceBuiltin.Bool) {
+							return 'Any_toBool_(' + baseF + ')'
+						}
+						return '((' + stringifyType(t) + ')(size_t)(' + baseF + '))'
+					}
+
+					if stringifyType(awaitedAsyncF) == 'Any_*' {
+						return 'hexaAwaitAnyFiber_((struct Any_*)(size_t)(' + printExpression(awaitOperand) + '))'
+					}
+
+					return 'hexaAwaitAnyFiber_((struct Any_*)(size_t)(' + printExpression(awaitOperand) + '))'
+				}
 				// C++ forbids `co_await` inside `catch` (C2304) — fall back
 				// to the settled `.value` read below (no suspension).
 				if insideAsyncFunction, not insideCatch {
