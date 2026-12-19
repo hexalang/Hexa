@@ -6,6 +6,377 @@
 /// Generates simplified view of syntax tree for easier later generation.
 /// Transforms typed abstract syntax tree to a simpler representation called "nice nodes", suitable for code generation.
 /// Also does some basic optimizations.
+class NiceTypes {
+	var typer: Typer
+	var project: Project
+	var niceProject: NiceProject
+
+	/// Declaration NODE → its Nice declaration (one identity per class).
+	/// KEYED BY NODE: a `Map` with a CLASS key hashes by value, so every generic
+	/// instantiation collided onto one entry (170 `ArrayPointer` instances
+	/// shared a single NiceClass and the last class pass won the fields).
+	let classes [Node : NiceClass] = [:]
+	/// Declaration NODE → its Nice descriptor
+	let enums [Node : NiceEnumType] = [:]
+
+	// Built-in singletons, mirrored onto `niceProject` by `setup`
+	var typeAny NiceType
+	var typeVoid NiceType
+	var typeBool NiceType
+	var typeInt NiceType
+	var typeInt8 NiceType
+	var typeInt16 NiceType
+	var typeInt32 NiceType
+	var typeInt64 NiceType
+	var typeUInt8 NiceType
+	var typeUInt16 NiceType
+	var typeUInt32 NiceType
+	var typeUInt64 NiceType
+	var typeFloat NiceType
+	var typeFloat32 NiceType
+	var typeNumber NiceType
+	var typeString NiceType
+	var typeRegExp NiceType
+	var typeClangWideChar NiceType
+	var typePromise NiceType
+	var typeNullFloat NiceType
+	var typeNullNumber NiceType
+	var typeNullFloat32 NiceType
+	var typeNullUInt64 NiceType
+
+	new () { }
+
+	/// Wire the translator to the frontend and publish the built-in singletons
+	/// BEFORE any expression is normalized.
+	fun setup(typer: Typer, project: Project, niceProject: NiceProject): Void {
+		this.typer = typer
+		this.project = project
+		this.niceProject = niceProject
+
+		this.typeAny = this.toNice(typer.typeAny)
+		this.typeBool = this.toNice(typer.typeBool)
+		this.typeInt = this.toNice(typer.typeInt)
+		this.typeInt8 = this.toNice(typer.typeInt8)
+		this.typeInt16 = this.toNice(typer.typeInt16)
+		this.typeInt32 = this.toNice(typer.typeInt32)
+		this.typeInt64 = this.toNice(typer.typeInt64)
+		this.typeUInt8 = this.toNice(typer.typeUInt8)
+		this.typeUInt16 = this.toNice(typer.typeUInt16)
+		this.typeUInt32 = this.toNice(typer.typeUInt32)
+		this.typeUInt64 = this.toNice(typer.typeUInt64)
+		this.typeFloat = this.toNice(typer.typeFloat)
+		this.typeFloat32 = this.toNice(typer.typeFloat32)
+		this.typeNumber = this.toNice(typer.typeNumber)
+		this.typeString = this.toNice(typer.typeString)
+		this.typeRegExp = this.toNice(typer.typeRegExp)
+		this.typeVoid = this.toNice(typer.typeVoid)
+		this.typePromise = NiceType.ClassInstance(this.classOf(typer.typePromise), null)
+		this.typeNullFloat = NiceType.Nullable(this.typeFloat)
+		this.typeNullNumber = NiceType.Nullable(this.typeNumber)
+		this.typeNullFloat32 = NiceType.Nullable(this.typeFloat32)
+		this.typeNullUInt64 = NiceType.Nullable(this.typeUInt64)
+
+		niceProject.typeAny = this.typeAny
+		niceProject.typeVoid = this.typeVoid
+		niceProject.typeBool = this.typeBool
+		niceProject.typeInt = this.typeInt
+		niceProject.typeInt8 = this.typeInt8
+		niceProject.typeInt16 = this.typeInt16
+		niceProject.typeInt32 = this.typeInt32
+		niceProject.typeInt64 = this.typeInt64
+		niceProject.typeUInt8 = this.typeUInt8
+		niceProject.typeUInt16 = this.typeUInt16
+		niceProject.typeUInt32 = this.typeUInt32
+		niceProject.typeUInt64 = this.typeUInt64
+		niceProject.typeFloat = this.typeFloat
+		niceProject.typeFloat32 = this.typeFloat32
+		niceProject.typeNumber = this.typeNumber
+		niceProject.typeString = this.typeString
+		niceProject.typeRegExp = this.typeRegExp
+		niceProject.typePromise = this.typePromise
+		niceProject.typeNullFloat = this.typeNullFloat
+		niceProject.typeNullNumber = this.typeNullNumber
+		niceProject.typeNullFloat32 = this.typeNullFloat32
+		niceProject.typeNullUInt64 = this.typeNullUInt64
+		niceProject.classAny = this.classOfType(typer.typeAny)
+		niceProject.classString = this.classOfType(typer.typeString)
+		niceProject.classPromise = this.classOf(typer.typePromise)
+
+		// `closures.hexa` needs the same global list the frontend project had
+		for name in typer.project.globals.keys() {
+			niceProject.globalNames.push(name)
+		}
+	}
+
+	/// The `NiceClass` for a frontend class (shell on first reference).
+	fun classOf(c: ClassType): NiceClass {
+		if c == null {
+			return this.niceProject.classAny
+		}
+
+		if c.parent != null {
+			if let cached = this.classes.get(c.parent) {
+				return cached
+			}
+		}
+
+		let kind = new NiceClass()
+		kind.parent = c.parent
+		kind.name = c.name
+		kind.builtin = builtinOfName(c.name)
+		kind.external = c.external
+		kind.useless = c.useless
+		kind.isInterface = c.kind == ClassKind.Interface
+		kind.isTypeAlias = c.kind == ClassKind.Type
+		kind.nameless = (c.name == null or c.name == '')
+		kind.headerless = c.name != null and c.name.startsWith('Struct_')
+		kind.genericParams = c.genericParams
+
+		if let instanceOf = c.instanceOf {
+			let template = this.classOf(instanceOf)
+			kind.instanceOf = template
+
+			// An instance clone's own `genericParams` is empty; the TEMPLATE's
+			// params are what make a bare generic class erase to `Any_*` in
+			// `stringifyType`. Copy them so an unemitted instance shell can
+			// never print a dangling `Name_*`.
+			if kind.genericParams == null or kind.genericParams.length == 0 {
+				kind.genericParams = template.genericParams
+			}
+		}
+
+		if let instanceParams = c.instanceParams {
+			for param in instanceParams {
+				kind.instanceParams.push(this.toNice(param))
+			}
+		}
+
+		if c.fieldNames != null {
+			for name in c.fieldNames {
+				kind.fieldNames.push(name)
+			}
+		}
+
+		if c.fields != null {
+			for name in c.fields.keys() {
+				switch c.fields.get(name) {
+					case Method: kind.fields.set(name, NiceMemberKind.Method)
+					case Variable: kind.fields.set(name, NiceMemberKind.Variable)
+					case null:
+				}
+			}
+		}
+
+		if c.parent != null {
+			this.classes.set(c.parent, kind)
+		}
+		return kind
+	}
+
+	fun classOfType(t: Type?): NiceClass {
+		if t == null {
+			return null
+		}
+
+		switch t {
+			case Class(c):
+				return this.classOf(c)
+			case ClassInstance(c, _):
+				return this.classOf(c)
+			case Nullable(inner):
+				return this.classOfType(inner)
+			case UnknownNullable(inner):
+				return this.classOfType(inner)
+			case Unknown(inner):
+				return this.classOfType(inner)
+			case _:
+				return null
+		}
+	}
+
+	/// The Nice descriptor for a frontend enum (cached).
+	fun enumOf(e: EnumType): NiceEnumType {
+		if e == null {
+			return null
+		}
+
+		if e.parent != null {
+			if let cached = this.enums.get(e.parent) {
+				return cached
+			}
+		}
+
+		let kind = new NiceEnumType(e.name)
+
+		if e.fieldNames != null {
+			for name in e.fieldNames {
+				kind.tagNames.push(name)
+			}
+		}
+
+		if let simple = e.fieldsTypeSimple {
+			kind.simple = this.toNice(simple)
+		}
+
+		if e.parent != null {
+			if let atts = this.project.mapDecorators.get(e.parent) {
+				if let castTo = Decorator.getDecorator(atts, 'castTo') {
+					if castTo.values.length > 0 {
+						switch castTo.values[0] {
+							case String(s): kind.cName = s
+							case _:
+						}
+					}
+				}
+			}
+		}
+
+		if e.parent != null {
+			this.enums.set(e.parent, kind)
+		}
+		return kind
+	}
+
+	/// The whole translation. `null` in, `null` out; null slots inside generic
+	/// argument lists are PRESERVED (an unfilled `Array<null>` mangles
+	/// differently from a bare `Array`, and `genC` prints a null generic as
+	/// `Any_*`).
+	fun toNice(t: Type?): NiceType? {
+		if t == null {
+			return null
+		}
+
+		switch t {
+			case Constant(value):
+				return NiceType.Constant(value)
+			case Generic(index, name):
+				return NiceType.Generic(index, name)
+			case Unknown(handle):
+				var inner: NiceType? = null
+
+				if handle != null {
+					if let value = handle.value {
+						inner = this.toNice(value)
+					}
+				}
+				return NiceType.Unknown(inner)
+			case UnknownNullable(handle):
+				var inner: NiceType? = null
+
+				if handle != null {
+					if let value = handle.value {
+						inner = this.toNice(value)
+					}
+				}
+				return NiceType.UnknownNullable(inner)
+			case Nullable(inner):
+				return NiceType.Nullable(this.toNice(inner))
+			case Class(c):
+				return NiceType.Class(this.classOf(c))
+			case ClassInstance(c, generics):
+				let kind = this.classOf(c)
+
+				// NULL generics stay null: enum equality is field-wise, so two
+				// fresh `[]` values are NOT equal — and every
+				// `NiceType.isBuiltin(t, NiceBuiltin.Any)`/`typeInt` identity check relies on it.
+				if generics == null {
+					return NiceType.ClassInstance(kind, null)
+				}
+
+				var g [NiceType] = []
+
+				for param in generics {
+					g.push(this.toNice(param))
+				}
+				return NiceType.ClassInstance(kind, g)
+			case SuperOf(c):
+				return NiceType.SuperOf(this.classOf(c))
+			case Enum(e):
+				return NiceType.Enum(this.enumOf(e))
+			case EnumInstance(e, tag):
+				return NiceType.EnumInstance(this.enumOf(e), tag)
+			case EnumConstructor(e, tag):
+				return NiceType.EnumConstructor(this.enumOf(e), tag)
+			case Function(args, returns, variadic):
+				var a [NiceFunctionArgument] = []
+
+				if args != null {
+					for arg in args {
+						let fa = new NiceFunctionArgument(this.toNice(arg.dataType))
+						fa.name = arg.name
+						fa.optional = arg.optional
+						a.push(fa)
+					}
+				}
+				return NiceType.Function(a, this.toNice(returns), variadic)
+			case Rest(element, native):
+				return NiceType.rest(this.toNice(element), native)
+			case Struct(names, types):
+				var ts [NiceType] = []
+
+				if types != null {
+					for x in types {
+						ts.push(this.toNice(x))
+					}
+				}
+				return NiceType.Struct(names, ts)
+		}
+
+		throw 'NiceTypes.toNice: unhandled Type ' + t
+	}
+}
+
+/// Frontend class name → `NiceBuiltin` (the single name-based mapping; every
+/// later pass compares the enum tag instead).
+fun builtinOfName(name: String): NiceBuiltin {
+	if name == null {
+		return NiceBuiltin.None
+	}
+
+	switch name {
+		case 'Any': return NiceBuiltin.Any
+		case 'Void': return NiceBuiltin.Void
+		case 'Bool': return NiceBuiltin.Bool
+		case 'Bool32': return NiceBuiltin.Bool32
+		case 'Bool8': return NiceBuiltin.Bool8
+		case 'CBool': return NiceBuiltin.CBool
+		case 'Int': return NiceBuiltin.Int
+		case 'Int8': return NiceBuiltin.Int8
+		case 'Int16': return NiceBuiltin.Int16
+		case 'Int32': return NiceBuiltin.Int32
+		case 'Int64': return NiceBuiltin.Int64
+		case 'UInt8': return NiceBuiltin.UInt8
+		case 'UInt16': return NiceBuiltin.UInt16
+		case 'UInt32': return NiceBuiltin.UInt32
+		case 'UInt64': return NiceBuiltin.UInt64
+		case 'Float': return NiceBuiltin.Float
+		case 'Float32': return NiceBuiltin.Float32
+		case 'Number': return NiceBuiltin.Number
+		case 'BigInt': return NiceBuiltin.BigInt
+		case 'SizeOfPointer': return NiceBuiltin.SizeOfPointer
+		case 'SignedSizeOfPointer': return NiceBuiltin.SignedSizeOfPointer
+		case 'String': return NiceBuiltin.String
+		case 'Array': return NiceBuiltin.Array
+		case 'Map': return NiceBuiltin.Map
+		case 'Set': return NiceBuiltin.Set
+		case 'Promise': return NiceBuiltin.Promise
+		case 'RegExp': return NiceBuiltin.RegExp
+		case 'ByValue': return NiceBuiltin.ByValue
+		case 'ArrayByValue': return NiceBuiltin.ArrayByValue
+		case 'ArrayPointer': return NiceBuiltin.ArrayPointer
+		case 'ConstArrayPointer': return NiceBuiltin.ConstArrayPointer
+		case 'RuntimeAllocated': return NiceBuiltin.RuntimeAllocated
+		case 'CString8': return NiceBuiltin.CString8
+		case 'CString16': return NiceBuiltin.CString16
+		case 'StackAsciiString': return NiceBuiltin.StackAsciiString
+		case 'HeapAsciiString': return NiceBuiltin.HeapAsciiString
+		case 'Embed': return NiceBuiltin.Embed
+		case 'ClangWideChar': return NiceBuiltin.ClangWideChar
+		case 'ClangChar': return NiceBuiltin.ClangChar
+		case _: return NiceBuiltin.None
+	}
+}
+
 @final
 class Normalizer {
 	var project: Project
@@ -296,6 +667,8 @@ class Normalizer {
 		} else {
 			niceProject.memory = Memory.Old32
 		}
+		niceProject.fiberAwait = project.defines.fiberAwait == true
+		niceProject.threadPool = project.defines.threadPool == true
 		niceProject.mapDecorators = project.mapDecorators
 
 		// Sort non-inherited & external classes upfront
