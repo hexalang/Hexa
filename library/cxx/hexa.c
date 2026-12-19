@@ -74,6 +74,14 @@
 		typedef void* LPFILETIME;
 		typedef void* LPTIME_ZONE_INFORMATION;
 		typedef void* HINTERNET;
+		typedef void* HWND;
+		typedef void* HINSTANCE;
+		typedef void* HICON;
+		typedef void* HCURSOR;
+		typedef void* HMENU;
+		typedef void* HBRUSH;
+		typedef void* HDC;
+		typedef long long (*WNDPROC)(void*, unsigned int, unsigned long long, long long);
 		typedef unsigned long* LPDWORD;
 		typedef unsigned long u_long;
 		#define HEAP_ZERO_MEMORY 0x00000008
@@ -711,7 +719,10 @@ inline void HexaAwaiter::await_suspend(std::coroutine_handle<> h) noexcept {
 // cross-promise resume order, only on single-promise settle-before-resume).
 // `extern "C"` so Hexa `timerPump()` can call it via plain `@rename`
 // (unmangled, like the `hexa*` host shims); body is C++ (coroutine_handle).
-extern "C" inline void hexaPumpResumes() noexcept {
+// Renamed `hexaPumpCoroutines_` when the fiberAwait pump (below, before
+// HEXA_PROMISE_CORO) landed: `hexaPumpResumes()` is now the dual-mode entry
+// — coroutines only, or coroutines + fiber waiters under HEXA_FIBER_AWAIT.
+static inline void hexaPumpCoroutines_() noexcept {
 	auto& v = hexaPendingAwaits();
 	size_t i = 0;
 	while (i < v.size()) {
@@ -748,6 +759,308 @@ struct HexaFinalUnref_ {
 	void await_suspend(std::coroutine_handle<>) const noexcept {}
 	void await_resume() const noexcept { hexaUnrefPromise_((void*)promise_); }
 };
+// ── fiberAwait runtime (genC `fiberAwait` define → HEXA_FIBER_AWAIT) ──────
+// Stackful same-thread async tasks as an alternative to the C++ coroutines
+// above: genC splits every `async fun` into a plain starter (allocates the
+// Promise + args record, calls hexaTaskStart_) and a plain impl function
+// with a catch trampoline, and lowers `await` to hexaAwait_(). Awaiting a
+// settled promise is a state check; awaiting a pending one SwitchToFiber-s
+// back to the activation parent (prevTask: whoever started/resumed this
+// task), and hexaPumpFibers_ (same timerPump slot) resumes the leaf waiter
+// when its promise settles. No thread is ever blocked and a task fiber is
+// pinned to its starter thread for life. Unsplit async functions (async
+// closures/varargs in the POC) still emit real coroutines and are pumped by
+// hexaPumpCoroutines_ above — the dual pump below runs both scans.
+// Rules: exceptions never propagate across a SwitchToFiber (the per-fn
+// trampoline is the catch boundary; hexaAwait_ rethrows *inside* the
+// awaiter fiber); the starter context fiber is the task's prevFiber_ and is
+// set once at start — a fiber suspended in a starter call or in hexaAwait_
+// can never be completed underneath its children.
+#ifdef HEXA_FIBER_AWAIT
+#ifdef _WIN32
+typedef void (__stdcall* HexaFiberProc_)(void*);
+extern "C" {
+void* __stdcall CreateFiberEx(unsigned long long, unsigned long long, unsigned long, HexaFiberProc_, void*);
+void __stdcall DeleteFiber(void*);
+void __stdcall SwitchToFiber(void*);
+void* __stdcall ConvertThreadToFiber(void*);
+unsigned long long __stdcall GetTickCount64(void);
+void timerPump_(void);
+}
+struct HexaTask_;
+struct HexaTask_ {
+	void* fiber_;
+	HexaPromiseBase* promise_;
+	void* record_;
+	void (*entry_)(void*);
+	// Who to switch back to on suspend/finish. Set ONLY at activation
+	// (starter switch-in or pump resume) — never at wake switches. While
+	// the task is suspended this may go stale (a fire-and-forget parent can
+	// finish and be deleted first; Perfide boot does exactly this) — it is
+	// only dereferenced at suspend/finish moments, where the invariant
+	// "resumer is blocked waiting for me, or is the main fiber" holds, and
+	// re-activation (pump) overwrites it before any dereference.
+	HexaTask_* resumerTask_;
+	HexaPromiseBase* waitPromise_;
+	const char* name_; // emitted fn name (starter passes it; traces only)
+	unsigned char done_;
+	HexaTask_* next_;
+};
+// Prefix of every genC-emitted per-function args record (layout contract).
+struct HexaTaskBase_ { void* promise_; HexaTask_* task_; };
+static __declspec(thread) HexaTask_* hexaCurrentTask_ = nullptr;
+static __declspec(thread) void* hexaMainFiber_ = nullptr;
+static __declspec(thread) HexaTask_* hexaActiveTasks_ = nullptr;
+static __declspec(thread) HexaTask_* hexaTaskPool_ = nullptr;
+static __declspec(thread) int hexaThreadInit_ = 0;
+// Trace levels (env HEXA_FIBER_TRACE): 1 = slow/error lines only, 2 = full
+// start/finish/await trace. File sink ONLY (fiber-trace.log) — stderr spew
+// made interactive sessions unusable and slowed the app measurably.
+static int hexaFiberTrace_() {
+	static int on_ = -1;
+	if (on_ < 0) {
+		const char* e_ = getenv("HEXA_FIBER_TRACE");
+		on_ = (e_ != nullptr && e_[0] == '2') ? 2 : (e_ != nullptr && e_[0] == '1') ? 1 : 0;
+	}
+	return on_;
+}
+// Trace sink: stderr AND fiber-trace.log (cwd) — the file copy survives
+// detached/headless runs where stderr goes nowhere, and is flushed per line
+// so the last lines before a crash always land.
+static FILE* hexaFiberTraceFile_() {
+	static FILE* f_ = nullptr;
+	static int tried_ = 0;
+	if (!tried_) {
+		tried_ = 1;
+		// Truncate per process: append mode accumulated stale full traces
+		// across runs and buried the current session's lines.
+		f_ = fopen("fiber-trace.log", "w");
+	}
+	return f_;
+}
+static unsigned long long hexaFiberNowMs_() {
+	return (unsigned long long)GetTickCount64();
+}
+#define HEXA_FIBER_TRACEF(...) do { if (hexaFiberTrace_() >= 2) { FILE* tf_ = hexaFiberTraceFile_(); if (tf_ != nullptr) { fprintf(tf_, "[fibr %llu] ", hexaFiberNowMs_()); fprintf(tf_, __VA_ARGS__); static int ln_ = 0; if (++ln_ >= 64) { ln_ = 0; fflush(tf_); } } } } while (0)
+#define HEXA_FIBER_SLOWF(...) do { if (hexaFiberTrace_() >= 1) { FILE* tf_ = hexaFiberTraceFile_(); if (tf_ != nullptr) { fprintf(tf_, "[fibr %llu] ", hexaFiberNowMs_()); fprintf(tf_, __VA_ARGS__); fflush(tf_); } } } while (0)
+static void hexaTaskThreadInit_() {
+	if (hexaThreadInit_) return;
+	hexaThreadInit_ = 1;
+	hexaMainFiber_ = ConvertThreadToFiber(nullptr);
+	if (hexaMainFiber_ == nullptr) {
+		fprintf(stderr, "hexa fiber: ConvertThreadToFiber failed\n");
+		ExitProcess(3);
+	}
+}
+static void hexaDoSwitch_(HexaTask_* t_) {
+	HexaTask_* cur_ = hexaCurrentTask_;
+	hexaCurrentTask_ = t_;
+	unsigned long long t0_ = hexaFiberTrace_() >= 1 ? hexaFiberNowMs_() : 0;
+	const char* runName_ = t_ != nullptr ? t_->name_ : nullptr; // capture now: struct may be recycled during the switch
+	SwitchToFiber(t_ != nullptr ? t_->fiber_ : hexaMainFiber_);
+	if (t0_ != 0) {
+		unsigned long long dt_ = hexaFiberNowMs_() - t0_;
+		if (dt_ >= (hexaFiberTrace_() >= 2 ? 50u : 100u)) {
+			HEXA_FIBER_SLOWF("slow-switch ran=%s task=%p ms=%llu\n", t_ != nullptr ? (runName_ != nullptr ? runName_ : "?") : "<main>", (void*)t_, dt_);
+		}
+	}
+	hexaCurrentTask_ = cur_;
+}
+// Activation switch-in (starter initial entry, pump resume): records the
+// resumer the task must return to on suspend/finish.
+static void hexaActivate_(HexaTask_* t_) {
+	t_->resumerTask_ = hexaCurrentTask_;
+	hexaDoSwitch_(t_);
+}
+// Wake switch (suspend/finish returning to the resumer): resumer links of
+// the woken task are NOT touched — its resumer is still whoever activated it.
+static void hexaWake_(HexaTask_* t_) {
+	hexaDoSwitch_(t_);
+}
+static void hexaTaskRecycle_(HexaTask_* t_) {
+	t_->fiber_ = nullptr;
+	t_->promise_ = nullptr;
+	t_->record_ = nullptr;
+	t_->entry_ = nullptr;
+	t_->resumerTask_ = nullptr;
+	t_->waitPromise_ = nullptr;
+	t_->name_ = nullptr;
+	t_->done_ = 0;
+	t_->next_ = hexaTaskPool_;
+	hexaTaskPool_ = t_;
+}
+static HexaTask_* hexaTaskAlloc_() {
+	HexaTask_* t_ = hexaTaskPool_;
+	if (t_ != nullptr) {
+		hexaTaskPool_ = t_->next_;
+		return t_;
+	}
+	return (HexaTask_*)HEXA_NEW(sizeof(HexaTask_));
+}
+static void hexaTaskUnlink_(HexaTask_* t_) {
+	HexaTask_** pp_ = &hexaActiveTasks_;
+	while (*pp_ != nullptr) {
+		if (*pp_ == t_) {
+			*pp_ = t_->next_;
+			break;
+		}
+		pp_ = &(*pp_)->next_;
+	}
+	t_->next_ = nullptr;
+}
+static void __stdcall hexaTaskFiberProc_(void* param_) {
+	HexaTask_* t_ = (HexaTask_*)param_;
+	t_->entry_(t_->record_);
+	ExitProcess(3); // unreachable: trampoline ends in hexaTaskFinish_
+}
+// Start a task eagerly (JS semantics): switch in, run to first suspension
+// (await on pending) or completion, switch back, return the promise.
+static void* hexaTaskStart_(void* promise_, void (*entry_)(void*), void* record_, const char* name_) {
+	hexaTaskThreadInit_();
+	HexaTask_* t_ = hexaTaskAlloc_();
+	t_->promise_ = (HexaPromiseBase*)promise_;
+	t_->record_ = record_;
+	t_->entry_ = entry_;
+	t_->resumerTask_ = hexaCurrentTask_;
+	t_->waitPromise_ = nullptr;
+	t_->name_ = name_;
+	t_->done_ = 0;
+	((HexaTaskBase_*)record_)->promise_ = promise_;
+	((HexaTaskBase_*)record_)->task_ = t_;
+	t_->fiber_ = CreateFiberEx(1024 * 1024, 64 * 1024, 0, &hexaTaskFiberProc_, t_);
+	if (t_->fiber_ == nullptr) {
+		fprintf(stderr, "hexa fiber: CreateFiberEx failed\n");
+		ExitProcess(3);
+	}
+	t_->next_ = hexaActiveTasks_;
+	hexaActiveTasks_ = t_;
+	HEXA_FIBER_TRACEF("start %s task=%p promise=%p prev=%p fiber=%p\n", t_->name_ != nullptr ? t_->name_ : "?", (void*)t_, promise_, (void*)t_->resumerTask_, t_->fiber_);
+	hexaActivate_(t_);
+	HEXA_FIBER_TRACEF("start-return task=%p done=%d\n", (void*)t_, (int)t_->done_);
+	if (t_->done_) {
+		DeleteFiber(t_->fiber_);
+		hexaTaskRecycle_(t_);
+	}
+	return promise_;
+}
+// Trampoline tail (per-fn, genC-emitted): promise settled, args record
+// released/freed by the trampoline; here the task's promise frame share is
+// dropped and control returns to the activation parent. Never returns.
+static void hexaTaskFinish_(HexaTask_* t_) {
+	HEXA_FIBER_TRACEF("finish %s task=%p promise=%p state=%d value=%p\n", t_->name_ != nullptr ? t_->name_ : "?", (void*)t_, (void*)t_->promise_, (int)t_->promise_->state_, (void*)t_->promise_->value_);
+	t_->done_ = 1;
+	hexaTaskUnlink_(t_);
+	hexaUnrefPromise_((void*)t_->promise_);
+	hexaWake_(t_->resumerTask_);
+	ExitProcess(3); // unreachable: resumer deletes this fiber
+}
+// `await` core (erased Any_* result, like HexaAwaiter::await_resume):
+// settled → value / rethrow reason; pending → suspend this task fiber
+// until the pump (or the settling task's finish-switch) resumes it.
+static __declspec(thread) int hexaAwaitTick_ = 0;
+static struct Any_* hexaAwait_(void* promise_) {
+	HexaPromiseBase* p_ = (HexaPromiseBase*)promise_;
+	for (;;) {
+		if (p_->state_ != 0) {
+			// Cooperative yield: sync-backed promises (fs.promises and
+			// friends) settle instantly, so a tool-heavy async task can run
+			// an entire multi-tool turn without ever suspending — the pump
+			// (and therefore the host frame loop) never regains the thread
+			// and the GUI looks dead. Every 256 settled awaits, register
+			// on the (already settled) promise and switch to the resumer;
+			// the activation chain unwinds to the main fiber, the pump
+			// budget returns to the host loop for a frame, and the pump
+			// scan resumes this task on a later iteration.
+			HexaTask_* t_ = hexaCurrentTask_;
+			if (t_ != nullptr && ++hexaAwaitTick_ >= 256) {
+				hexaAwaitTick_ = 0;
+				t_->waitPromise_ = p_;
+				HEXA_FIBER_TRACEF("await-yield promise=%p task=%p\n", (void*)p_, (void*)t_);
+				hexaWake_(t_->resumerTask_);
+				t_->waitPromise_ = nullptr;
+				continue;
+			}
+			if (p_->state_ == 1) return p_->value_;
+			hexaThrowAwaitReason_(p_->reason_);
+			return p_->value_;
+		}
+		HexaTask_* t_ = hexaCurrentTask_;
+		HEXA_FIBER_TRACEF("await-pending %s promise=%p task=%p\n", t_ != nullptr && t_->name_ != nullptr ? t_->name_ : "?", (void*)p_, (void*)t_);
+		if (t_ == nullptr) {
+			HEXA_FIBER_SLOWF("await-spin-fallback promise=%p (await outside task!)\n", (void*)p_);
+			// Await outside an async task (typer forbids it) on a pending
+			// promise: spin the frame pump until it settles. POC fallback
+			// only — reentrant timerPump iterates the same timer list the
+			// outer pump may be walking, so this path must stay cold.
+			while (p_->state_ == 0) timerPump_();
+			continue;
+		}
+		t_->waitPromise_ = p_;
+		hexaWake_(t_->resumerTask_);
+		t_->waitPromise_ = nullptr;
+		HEXA_FIBER_TRACEF("await-resumed %s promise=%p task=%p state=%d value=%p\n", t_->name_ != nullptr ? t_->name_ : "?", (void*)p_, (void*)t_, (int)p_->state_, (void*)p_->value_);
+	}
+}
+// Set when the budget below defers settled waiters to a later pump;
+// cleared when a pump drains the scan. The host loop polls this to
+// park 0 ms while async work is pending (priority: paint first, park
+// only when actually idle — see main-hexa.cpp loop).
+static int hexaDeferredFlag_ = 0;
+static void hexaPumpFibers_() {
+	// Bounded activations per pump call: resuming a task can settle the
+	// next waiter's promise, whose resume runs more sync tool work, whose
+	// settle resumes the next... an unbounded quiescence loop monopolizes
+	// the main thread for a whole agent turn (no frames, no messages).
+	// Leftover settled waiters resume on the next pump (next host-loop
+	// iteration) — the slice bounds preemption latency for paint/input,
+	// it does not throttle throughput: the host re-enters the pump
+	// immediately while this flag is set (park 0).
+	int budget_ = 256;
+	unsigned long long pumpT0_ = hexaFiberNowMs_();
+	for (;;) {
+		HexaTask_* found_ = nullptr;
+		for (HexaTask_* t_ = hexaActiveTasks_; t_ != nullptr; t_ = t_->next_) {
+			if (t_->waitPromise_ != nullptr && t_->waitPromise_->state_ != 0) {
+				found_ = t_;
+				break;
+			}
+		}
+		if (found_ == nullptr) {
+			hexaDeferredFlag_ = 0;
+			return;
+		}
+		if (--budget_ < 0 || hexaFiberNowMs_() - pumpT0_ > 16) {
+			hexaDeferredFlag_ = 1;
+			HEXA_FIBER_TRACEF("pump budget exhausted, deferring\n");
+			return;
+		}
+		HEXA_FIBER_TRACEF("pump-resume %s task=%p promise=%p\n", found_->name_ != nullptr ? found_->name_ : "?", (void*)found_, (void*)found_->waitPromise_);
+		hexaActivate_(found_);
+		if (found_->done_) {
+			DeleteFiber(found_->fiber_);
+			hexaTaskRecycle_(found_);
+		}
+	}
+}
+extern "C" inline void hexaPumpResumes() noexcept {
+	hexaPumpCoroutines_();
+	hexaPumpFibers_();
+}
+// Host-loop priority query (via c.hexa `pumpDeferredWork`): 1 while
+// budget-deferred settled fiber waiters remain for the next pump.
+extern "C" inline int hexaPumpDeferredWork_(void) {
+	return hexaDeferredFlag_;
+}
+#endif // _WIN32
+#else // !HEXA_FIBER_AWAIT
+extern "C" inline void hexaPumpResumes() noexcept {
+	hexaPumpCoroutines_();
+}
+// Coroutine pump drains every settled waiter per call — nothing defers.
+extern "C" inline int hexaPumpDeferredWork_(void) {
+	return 0;
+}
+#endif // HEXA_FIBER_AWAIT
 #define HEXA_PROMISE_CORO(S) struct HexaPromiseType_##S { S* promise_; S* get_return_object() noexcept { void** mem = (void**)HEXA_NEW(sizeof(S)); mem[0] = (void*)&S##_$; HexaPromiseBase* pb_ = (HexaPromiseBase*)mem; pb_->rc_ = 2; pb_->state_ = 0; pb_->value_ = nullptr; pb_->reason_ = nullptr; promise_ = (S*)mem; return promise_; } std::suspend_never initial_suspend() noexcept { return {}; } HexaFinalUnref_<S> final_suspend() noexcept { return HexaFinalUnref_<S>{promise_}; } void unhandled_exception() noexcept { if (!hexaPromiseCatch_(promise_)) ExitProcess(3); } void return_value(Any_* v) noexcept { promise_->value_ = v; promise_->state_ = 1; } }; HexaAwaiter operator co_await(S& p) noexcept { return HexaAwaiter{(void*)&p}; } namespace std { template<typename... A> struct coroutine_traits<S*, A...> { using promise_type = HexaPromiseType_##S; }; }
 #endif
 /*
@@ -850,6 +1163,653 @@ typedef struct Any_ Any_;
 inline Any_* AnyValue_::operator->() const {
 	static Any_ stub;
 	return (value_ != nullptr)? value_ : &stub;
+// ── threadPool skeleton (HEXA_THREAD_POOL): explicit spawn under ops ──────
+// Workers execute RAW native ops only (op-descriptor jobs): no Hexa code,
+// no Hexa heap, no fibers on worker threads. The owner thread enqueues a
+// job, gets back a Promise (slot-cached: a descriptor's promise is reused
+// while its rc_ == 1 — only the slot share remains — and freshly allocated
+// otherwise), and awaits it like any other promise. Completion is an
+// interlocked settle hinge: payload fields are written first, then
+// `state_` flips via InterlockedExchange (full barrier). Result bytes are
+// malloc'd by the worker; ownership transfers to the owner thread at
+// take-result, where Hexa objects are materialized (owner thread only).
+// Hexa-side API (library/c/fs.hexa + process.hexa declare):
+// hexaPoolReadFileCached_ / hexaPoolWriteFileCached_ /
+// hexaPoolReaddirCached_ / hexaPoolStatCached_ / hexaPoolHttpCached_ /
+// hexaPoolPipeReadCached_ / hexaPoolPipeWriteCached_ / hexaPoolResultLen_ /
+// hexaPoolResultError_ / hexaPoolResultCount_ / hexaPoolEntryLen_ /
+// hexaPoolEntryIsDir_ / hexaPoolEntryName_ / hexaPoolStatAttrs_ /
+// hexaPoolStatSize_ / hexaPoolStatMtimeMs_ / hexaPoolHttpStatus_ /
+// hexaPoolHttpStage_ / hexaPoolHttpHeaders_ / hexaPoolTakeResult_ /
+// hexaPoolReleaseJob_ / hexaStringFromUtf8Bytes_ / hexaMemcpyRaw_ /
+// hexaFreeRaw_.
+// PLACEMENT: this section must stay AFTER the `HexaNone_` definition
+// (the settle hinge writes `&HexaNone_`; it is `static`, so do NOT
+// forward-declare it — a prior extern/static mismatch cost a linkage
+// error). It only needs `HexaPromiseBase` (earlier), `HexaNone_`, and
+// the `String_$fromUTF16*` declares below.
+#ifdef HEXA_THREAD_POOL
+#ifdef _WIN32
+#include <atomic>
+// String_ is defined further down this prologue; the pool only passes
+// pointers around and reads length_/bytes_ through this mirror (layout
+// contract, same pattern as HexaPromiseBase).
+struct String_;
+typedef struct String_ String_;
+struct HexaStringMirror_ {
+	const void* _;
+	int32_t rc_;
+	int32_t length_;
+	const void* next_;
+	int32_t bytesLength_;
+	int32_t bytesHash_;
+	const uint16_t* bytes_;
+};
+// Buffer layout mirror (class Buffer in library/c/c.hexa: length, bytes) —
+// enqueue copies request/write payloads out of live Hexa Buffers.
+struct HexaBufferMirror_ {
+	const void* _;
+	int32_t rc_;
+	int32_t length_;
+	const unsigned char* bytes_;
+};
+extern "C" {
+void* __stdcall CreateSemaphoreW(const void*, long, long, const uint16_t*);
+int __stdcall ReleaseSemaphore(void*, long, long*);
+unsigned long __stdcall WaitForSingleObject(void*, unsigned long);
+void* __stdcall CreateThread(void*, size_t, unsigned long (__stdcall*)(void*), void*, unsigned long, unsigned long*);
+void __stdcall AcquireSRWLockExclusive(void*);
+void __stdcall ReleaseSRWLockExclusive(void*);
+unsigned long __stdcall GetLastError(void);
+int __stdcall MultiByteToWideChar(unsigned int, unsigned long, const char*, int, uint16_t*, int);
+int __stdcall WideCharToMultiByte(unsigned int, unsigned long, const uint16_t*, int, char*, int, const char*, int*);
+void* __stdcall CreateFileW(const uint16_t*, unsigned long, unsigned long, const void*, unsigned long, unsigned long, const void*);
+int __stdcall ReadFile(void*, void*, unsigned long, unsigned long*, void*);
+int __stdcall WriteFile(void*, const void*, unsigned long, unsigned long*, void*);
+int __stdcall GetFileSizeEx(void*, long long*);
+int __stdcall CloseHandle(void*);
+int __stdcall GetProcessAffinityMask(void*, unsigned long long*, unsigned long long*);
+int __stdcall GetLogicalProcessorInformationEx(int, void*, unsigned long*);
+unsigned long __stdcall GetModuleFileNameW(void*, uint16_t*, unsigned long);
+void* __stdcall FindFirstFileW(const uint16_t*, void*);
+int __stdcall FindNextFileW(void*, void*);
+int __stdcall FindClose(void*);
+int __stdcall GetFileAttributesExW(const uint16_t*, int, void*);
+// WinHTTP (worker-side single round trip; winhttp.lib via the TU's own
+// `#pragma comment(lib)` in library/c/win32.hexa — same surface the Hexa
+// httpSingleRequest uses, re-declared pointer-shaped for raw workers).
+void* __stdcall WinHttpOpen(const uint16_t*, unsigned long, const uint16_t*, const uint16_t*, unsigned long);
+void* __stdcall WinHttpConnect(void*, const uint16_t*, unsigned short, unsigned long);
+void* __stdcall WinHttpOpenRequest(void*, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*, const uint16_t*, unsigned long);
+int __stdcall WinHttpSendRequest(void*, const uint16_t*, unsigned long, unsigned char*, unsigned long, unsigned long, unsigned long long);
+int __stdcall WinHttpReceiveResponse(void*, void*);
+int __stdcall WinHttpQueryHeaders(void*, unsigned long, const uint16_t*, void*, unsigned long*, void*);
+int __stdcall WinHttpQueryDataAvailable(void*, unsigned long*);
+int __stdcall WinHttpReadData(void*, void*, unsigned long, unsigned long*);
+int __stdcall WinHttpSetOption(void*, unsigned long, void*, unsigned long);
+int __stdcall WinHttpSetTimeouts(void*, int, int, int, int);
+int __stdcall WinHttpCloseHandle(void*);
+// String factories defined in the generated body (library/c/string.hexa):
+// fromUTF16Own ADOPTS the malloc'd buffer (length counted, embedded NULs ok).
+String_* String_$fromUTF16Own_(uint16_t*, int32_t);
+String_* String_$fromUTF16z_(const uint16_t*);
+}
+// Defined by genC after Types (static, needs complete Promise_$Any_).
+// MUST keep C++ linkage: genC emits the definition inside its
+// `extern "C++"` region — declaring it inside the extern "C" block
+// above is a linkage contradiction MSVC rejects (C2732; clang accepts).
+static void* hexaNewPromiseAny_(void);
+#define HEXA_POOL_OP_READFILE 1
+#define HEXA_POOL_OP_WRITEFILE 2
+#define HEXA_POOL_OP_READDIR 3
+#define HEXA_POOL_OP_STAT 4
+#define HEXA_POOL_OP_HTTP 5
+#define HEXA_POOL_OP_PIPE_READ 6
+#define HEXA_POOL_OP_PIPE_WRITE 7
+struct HexaPoolJob_ {
+	HexaPromiseBase* promise_; // slot promise (cached; reused while rc_ == 1)
+	uint16_t* path_;           // malloc'd UTF-16 copy (owner frees at release)
+	uint16_t* content_;        // WRITEFILE: malloc'd UTF-16 payload copy (owner frees at release)
+	int32_t contentLen_;       // WRITEFILE: payload length in UTF-16 units (embedded NULs ok)
+	uint32_t statAttrs_;       // STAT: dwFileAttributes (worker-written, owner-read)
+	double statSize_;          // STAT: file size as double (FsStatInfo.size is Float)
+	double statMtimeMs_;       // STAT: write-time converted to Unix ms (sync-parity)
+	void* pipe_;               // PIPE_READ/WRITE: borrowed raw pipe HANDLE (not owned by the job)
+	uint16_t* httpMethod_;     // HTTP: malloc'd copies (owner frees at release)
+	uint16_t* httpHost_;
+	uint16_t* httpPath_;
+	uint16_t* httpHeaders_;
+	unsigned char* reqBody_;   // HTTP/PIPE_WRITE: malloc'd payload copy (owner frees at release)
+	int32_t reqBodyLen_;
+	int32_t httpPort_;
+	int32_t httpSecure_;
+	int32_t timeoutMs_;
+	int32_t httpStatus_;       // HTTP result: status code (worker-written)
+	int32_t httpStage_;        // HTTP failure stage 1..5 (owner maps to message text; 6 = reading, never an error)
+	uint16_t* httpHeadersOut_; // HTTP result: malloc'd raw headers (owner frees at release)
+	int32_t httpHeadersLen_;   // byte count of httpHeadersOut_ as returned by WinHTTP
+	unsigned char* buf_;       // worker malloc'd result (ownership transfers at take)
+	int32_t len_;
+	unsigned long err_;        // Win32 error (0 = ok); owner checks before touching buf_
+	int32_t op_;
+	HexaPoolJob_* next_;       // queue / free-list link
+	HexaPoolJob_* allNext_;    // registry link (every live descriptor)
+};
+static void* hexaPoolLock_ = nullptr; // SRWLOCK_INIT
+// Work-queue signal: a SEMAPHORE, not an auto-reset event — back-to-back
+// enqueues must not coalesce wakeups (two SetEvents while signaled wake
+// only one worker and strand the second job; caught by the concurrent
+// pool-readfile test). One ReleaseSemaphore per job; the count also makes
+// the workers-starting-after-first-spawn race harmless.
+static void* hexaPoolQueueSem_ = nullptr;
+static HexaPoolJob_* hexaPoolQueueHead_ = nullptr;
+static HexaPoolJob_* hexaPoolQueueTail_ = nullptr;
+static HexaPoolJob_* hexaPoolFree_ = nullptr;
+static HexaPoolJob_* hexaPoolAll_ = nullptr;
+static int hexaPoolInited_ = 0;
+static void hexaPoolLockEnter_(void) { AcquireSRWLockExclusive(&hexaPoolLock_); }
+static void hexaPoolLockExit_(void) { ReleaseSRWLockExclusive(&hexaPoolLock_); }
+static void hexaPoolExecReadFile_(HexaPoolJob_* job_) {
+	job_->buf_ = nullptr;
+	job_->len_ = 0;
+	job_->err_ = 0;
+	if (job_->path_ == nullptr) {
+		job_->err_ = 87; // ERROR_INVALID_PARAMETER (empty path)
+		return;
+	}
+	void* h_ = CreateFileW(job_->path_, 0x80000000u, 0x00000003u, nullptr, 3u, 0x80u, nullptr);
+	if (h_ == (void*)(int64_t)-1) {
+		job_->err_ = GetLastError();
+		return;
+	}
+	long long sz_ = 0;
+	if (!GetFileSizeEx(h_, &sz_) || sz_ < 0 || sz_ > (512LL << 20)) {
+		job_->err_ = GetLastError() != 0 ? GetLastError() : 87;
+		CloseHandle(h_);
+		return;
+	}
+	unsigned char* buf_ = (unsigned char*)malloc(sz_ > 0 ? (size_t)sz_ : 1);
+	if (buf_ == nullptr) {
+		job_->err_ = 14; // ERROR_OUTOFMEMORY
+		CloseHandle(h_);
+		return;
+	}
+	unsigned long total_ = 0;
+	while ((long long)total_ < sz_) {
+		unsigned long want_ = (unsigned long)(((sz_ - (long long)total_) > 65536) ? 65536 : (sz_ - (long long)total_));
+		unsigned long done_ = 0;
+		if (!ReadFile(h_, buf_ + total_, want_, &done_, nullptr) || done_ == 0) {
+			job_->err_ = GetLastError() != 0 ? GetLastError() : 109; // ERROR_BROKEN_PIPE-ish short read
+			break;
+		}
+		total_ += done_;
+	}
+	CloseHandle(h_);
+	if (job_->err_ != 0) {
+		free(buf_);
+		return;
+	}
+	job_->buf_ = buf_;
+	job_->len_ = (int32_t)total_;
+}
+// WRITEFILE: the payload arrives as the descriptor's UTF-16 copy (never a
+// live Hexa String); the worker converts to UTF-8 into its own malloc'd
+// buffer (raw Win32 only), then writes. Mirrors Fs.writeFileSync
+// (CREATE_ALWAYS, share read/write, 64 KiB chunks) minus the Hexa heap.
+// No result buffer: buf_ stays nullptr, len_ = bytes written.
+static void hexaPoolExecWriteFile_(HexaPoolJob_* job_) {
+	job_->buf_ = nullptr;
+	job_->len_ = 0;
+	job_->err_ = 0;
+	if (job_->path_ == nullptr) {
+		job_->err_ = 87; // ERROR_INVALID_PARAMETER (empty path)
+		return;
+	}
+	void* h_ = CreateFileW(job_->path_, 0x40000000u, 0x00000003u, nullptr, 2u, 0x80u, nullptr);
+	if (h_ == (void*)(int64_t)-1) {
+		job_->err_ = GetLastError();
+		return;
+	}
+	unsigned char* bytes_ = nullptr;
+	int32_t nBytes_ = 0;
+	if (job_->content_ != nullptr && job_->contentLen_ > 0) {
+		int n_ = WideCharToMultiByte(65001u, 0, job_->content_, job_->contentLen_, nullptr, 0, nullptr, nullptr);
+		if (n_ <= 0) {
+			job_->err_ = GetLastError() != 0 ? GetLastError() : 13; // ERROR_INVALID_DATA
+			CloseHandle(h_);
+			return;
+		}
+		bytes_ = (unsigned char*)malloc((size_t)n_);
+		if (bytes_ == nullptr) {
+			job_->err_ = 14; // ERROR_OUTOFMEMORY
+			CloseHandle(h_);
+			return;
+		}
+		WideCharToMultiByte(65001u, 0, job_->content_, job_->contentLen_, (char*)bytes_, n_, nullptr, nullptr);
+		nBytes_ = n_;
+	}
+	unsigned long total_ = 0;
+	while ((int32_t)total_ < nBytes_) {
+		unsigned long want_ = (unsigned long)(((nBytes_ - (int32_t)total_) > 65536) ? 65536 : (nBytes_ - (int32_t)total_));
+		unsigned long done_ = 0;
+		if (!WriteFile(h_, bytes_ + total_, want_, &done_, nullptr) || done_ == 0) {
+			job_->err_ = GetLastError() != 0 ? GetLastError() : 109; // ERROR_BROKEN_PIPE-ish short write
+			break;
+		}
+		total_ += done_;
+	}
+	CloseHandle(h_);
+	free(bytes_);
+	job_->len_ = (int32_t)total_;
+}
+// READDIR: worker walks FindFirstFileW/FindNextFileW over `<path>\*` and
+// packs every entry into one malloc'd buffer —
+//   int32 count, then per entry: int32 nameLen (UTF-16 units),
+//   int32 isDir, uint16 name[] (no NUL). "." / ".." skipped (Node parity
+//   with Fs.readdirSync). Owner materializes Strings/FsDirentInfo from
+//   the buffer via the entry accessors below; take-result ownership
+//   applies to buf_ as with READFILE (here: freed at release, the
+//   materialized Strings own their copies).
+static void hexaPoolExecReaddir_(HexaPoolJob_* job_) {
+	job_->buf_ = nullptr;
+	job_->len_ = 0;
+	job_->err_ = 0;
+	if (job_->path_ == nullptr) {
+		job_->err_ = 87; // ERROR_INVALID_PARAMETER (empty path)
+		return;
+	}
+	size_t plen_ = 0;
+	while (job_->path_[plen_] != 0) plen_++;
+	uint16_t* pat_ = (uint16_t*)malloc((plen_ + 3) * sizeof(uint16_t));
+	if (pat_ == nullptr) {
+		job_->err_ = 14; // ERROR_OUTOFMEMORY
+		return;
+	}
+	memcpy(pat_, job_->path_, plen_ * sizeof(uint16_t));
+	pat_[plen_] = (uint16_t)'\\';
+	pat_[plen_ + 1] = (uint16_t)'*';
+	pat_[plen_ + 2] = 0;
+	unsigned char data_[592];
+	memset(data_, 0, sizeof(data_));
+	void* h_ = FindFirstFileW(pat_, data_);
+	free(pat_);
+	if (h_ == (void*)(int64_t)-1) {
+		job_->err_ = GetLastError();
+		return;
+	}
+	size_t cap_ = 4096;
+	size_t used_ = 4; // header (count) reserved, patched at the end
+	int32_t count_ = 0;
+	unsigned char* buf_ = (unsigned char*)malloc(cap_);
+	if (buf_ == nullptr) {
+		FindClose(h_);
+		job_->err_ = 14;
+		return;
+	}
+	for (;;) {
+		uint32_t attrs_ = *(uint32_t*)(data_);
+		uint16_t* nameW_ = (uint16_t*)(data_ + 44);
+		size_t nlen_ = 0;
+		while (nlen_ < 260 && nameW_[nlen_] != 0) nlen_++;
+		int isDot_ = (nlen_ == 1 && nameW_[0] == (uint16_t)'.') || (nlen_ == 2 && nameW_[0] == (uint16_t)'.' && nameW_[1] == (uint16_t)'.');
+		if (!isDot_) {
+			size_t need_ = used_ + 8 + nlen_ * sizeof(uint16_t);
+			if (need_ > cap_) {
+				size_t ncap_ = cap_ * 2;
+				while (ncap_ < need_) ncap_ *= 2;
+				unsigned char* nbuf_ = (unsigned char*)realloc(buf_, ncap_);
+				if (nbuf_ == nullptr) {
+					free(buf_);
+					FindClose(h_);
+					job_->err_ = 14;
+					return;
+				}
+				buf_ = nbuf_;
+				cap_ = ncap_;
+			}
+			*(int32_t*)(buf_ + used_) = (int32_t)nlen_;
+			*(int32_t*)(buf_ + used_ + 4) = (attrs_ & 0x10u) != 0 ? 1 : 0; // FILE_ATTRIBUTE_DIRECTORY
+			memcpy(buf_ + used_ + 8, nameW_, nlen_ * sizeof(uint16_t));
+			used_ = need_;
+			count_++;
+		}
+		if (!FindNextFileW(h_, data_)) break;
+	}
+	FindClose(h_);
+	*(int32_t*)buf_ = count_;
+	job_->buf_ = buf_;
+	job_->len_ = (int32_t)used_;
+}
+// STAT: worker fills the stat fields from GetFileAttributesExW
+// (WIN32_FILE_ATTRIBUTE_DATA: attrs@0, writeTime@20, sizeHigh@28,
+// sizeLow@32). mtimeMs conversion mirrors Fs.statInfoSync exactly
+// (only meaningful for files; the owner wrapper leaves dirs at 0).
+static void hexaPoolExecStat_(HexaPoolJob_* job_) {
+	job_->buf_ = nullptr;
+	job_->len_ = 0;
+	job_->err_ = 0;
+	job_->statAttrs_ = 0;
+	job_->statSize_ = 0;
+	job_->statMtimeMs_ = 0;
+	if (job_->path_ == nullptr) {
+		job_->err_ = 87; // ERROR_INVALID_PARAMETER (empty path)
+		return;
+	}
+	unsigned char data_[36];
+	memset(data_, 0, sizeof(data_));
+	if (!GetFileAttributesExW(job_->path_, 0, data_)) {
+		job_->err_ = GetLastError();
+		return;
+	}
+	job_->statAttrs_ = *(uint32_t*)(data_);
+	uint64_t ticks_ = *(uint64_t*)(data_ + 20);
+	if (ticks_ >= 116444736000000000ULL) job_->statMtimeMs_ = (double)(ticks_ - 116444736000000000ULL) / 10000.0;
+	job_->statSize_ = (double)(*(uint32_t*)(data_ + 28)) * 4294967296.0 + (double)(*(uint32_t*)(data_ + 32));
+}
+// PIPE_READ: one blocking ReadFile of up to 64 KiB from a child pipe.
+// len_==0 (or err_!=0) is EOF/error — the owner reader loop stops.
+// The handle is borrowed: the owner must not close it while a read job
+// is in flight (finish/kill closes only after process exit, which
+// itself delivers the EOF this read is waiting for).
+static void hexaPoolExecPipeRead_(HexaPoolJob_* job_) {
+	job_->buf_ = nullptr;
+	job_->len_ = 0;
+	job_->err_ = 0;
+	if (job_->pipe_ == nullptr) {
+		job_->err_ = 87;
+		return;
+	}
+	unsigned char* buf_ = (unsigned char*)malloc(65536);
+	if (buf_ == nullptr) {
+		job_->err_ = 14;
+		return;
+	}
+	unsigned long got_ = 0;
+	if (!ReadFile(job_->pipe_, buf_, 65536u, &got_, nullptr)) {
+		job_->err_ = GetLastError();
+		free(buf_);
+		return;
+	}
+	job_->buf_ = buf_;
+	job_->len_ = (int32_t)got_;
+}
+// PIPE_WRITE: blocking WriteFile loop over the payload copy (whole
+// message per job — the owner writer loop preserves ordering).
+static void hexaPoolExecPipeWrite_(HexaPoolJob_* job_) {
+	job_->buf_ = nullptr;
+	job_->len_ = 0;
+	job_->err_ = 0;
+	if (job_->pipe_ == nullptr) {
+		job_->err_ = 87;
+		return;
+	}
+	int32_t total_ = 0;
+	while (total_ < job_->reqBodyLen_) {
+		int32_t want_ = job_->reqBodyLen_ - total_;
+		if (want_ > 65536) want_ = 65536;
+		unsigned long done_ = 0;
+		if (!WriteFile(job_->pipe_, job_->reqBody_ + total_, (unsigned long)want_, &done_, nullptr) || done_ == 0) {
+			job_->err_ = GetLastError() != 0 ? GetLastError() : 109;
+			break;
+		}
+		total_ += (int32_t)done_;
+	}
+	job_->len_ = total_;
+}
+static size_t hexaPoolWcsLen_(const uint16_t* s_) {
+	size_t n_ = 0;
+	if (s_ != nullptr) {
+		while (s_[n_] != 0) n_++;
+	}
+	return n_;
+}
+// HTTP: ONE raw WinHTTP round trip on the worker (the Hexa-side
+// httpSingleRequest transliterated — same options/timeouts/flags).
+// Redirects are NOT followed here (owner loop follows, like
+// httpRequestRaw does around httpSingleRequest). Read-stage failures
+// keep sync parity: partial body returns as success. httpStage_
+// records 1 open / 2 connect / 3 open-request / 4 send / 5 receive.
+static void hexaPoolExecHttp_(HexaPoolJob_* job_) {
+	job_->buf_ = nullptr;
+	job_->len_ = 0;
+	job_->err_ = 0;
+	job_->httpStatus_ = 0;
+	job_->httpStage_ = 0;
+	job_->httpHeadersOut_ = nullptr;
+	job_->httpHeadersLen_ = 0;
+	void* session_ = nullptr;
+	void* conn_ = nullptr;
+	void* req_ = nullptr;
+	job_->httpStage_ = 1;
+	session_ = WinHttpOpen((const uint16_t*)L"Hexa/1.0", 0, nullptr, nullptr, 0);
+	if (session_ == nullptr) {
+		job_->err_ = GetLastError();
+		goto done;
+	}
+	{
+		unsigned long zero_ = 0;
+		WinHttpSetOption(session_, 88, &zero_, 4); // REDIRECT_POLICY = never (owner follows)
+	}
+	WinHttpSetTimeouts(session_, job_->timeoutMs_, job_->timeoutMs_, job_->timeoutMs_, job_->timeoutMs_);
+	job_->httpStage_ = 2;
+	conn_ = WinHttpConnect(session_, job_->httpHost_, (unsigned short)job_->httpPort_, 0);
+	if (conn_ == nullptr) {
+		job_->err_ = GetLastError();
+		goto done;
+	}
+	job_->httpStage_ = 3;
+	req_ = WinHttpOpenRequest(conn_, job_->httpMethod_, job_->httpPath_, nullptr, nullptr, nullptr, job_->httpSecure_ != 0 ? 0x00800000u : 0u);
+	if (req_ == nullptr) {
+		job_->err_ = GetLastError();
+		goto done;
+	}
+	job_->httpStage_ = 4;
+	if (WinHttpSendRequest(req_, job_->httpHeaders_, (unsigned long)hexaPoolWcsLen_(job_->httpHeaders_), job_->reqBody_, (unsigned long)job_->reqBodyLen_, (unsigned long)job_->reqBodyLen_, 0) == 0) {
+		job_->err_ = GetLastError();
+		goto done;
+	}
+	job_->httpStage_ = 5;
+	if (WinHttpReceiveResponse(req_, nullptr) == 0) {
+		job_->err_ = GetLastError();
+		goto done;
+	}
+	job_->httpStage_ = 6; // reading: failures below keep the partial body (sync parity)
+	{
+		unsigned long st_ = 0;
+		unsigned long stLen_ = 4;
+		if (WinHttpQueryHeaders(req_, 19u + 0x20000000u, nullptr, &st_, &stLen_, nullptr) != 0) job_->httpStatus_ = (int32_t)st_;
+	}
+	{
+		unsigned long hcap_ = 32768;
+		uint16_t* hbuf_ = (uint16_t*)malloc(hcap_);
+		if (hbuf_ != nullptr) {
+			unsigned long hlen_ = hcap_;
+			int hok_ = WinHttpQueryHeaders(req_, 22, nullptr, hbuf_, &hlen_, nullptr);
+			if (!hok_ && GetLastError() == 122uL && hlen_ > hcap_) {
+				uint16_t* bigger_ = (uint16_t*)realloc(hbuf_, hlen_);
+				if (bigger_ != nullptr) {
+					hbuf_ = bigger_;
+					hcap_ = hlen_;
+					hlen_ = hcap_;
+					hok_ = WinHttpQueryHeaders(req_, 22, nullptr, hbuf_, &hlen_, nullptr);
+				}
+			}
+			if (hok_ != 0) {
+				job_->httpHeadersOut_ = hbuf_;
+				job_->httpHeadersLen_ = (int32_t)hlen_;
+				hbuf_ = nullptr;
+			}
+			free(hbuf_);
+		}
+	}
+	{
+		size_t cap_ = 65536;
+		size_t used_ = 0;
+		unsigned char* buf_ = (unsigned char*)malloc(cap_);
+		if (buf_ != nullptr) {
+			for (;;) {
+				unsigned long avail_ = 0;
+				if (WinHttpQueryDataAvailable(req_, &avail_) == 0 || avail_ == 0) break;
+				size_t want_ = avail_ > 65536u ? 65536u : avail_;
+				if (used_ + want_ > cap_) {
+					size_t ncap_ = cap_ * 2;
+					while (ncap_ < used_ + want_) ncap_ *= 2;
+					unsigned char* nbuf_ = (unsigned char*)realloc(buf_, ncap_);
+					if (nbuf_ == nullptr) break;
+					buf_ = nbuf_;
+					cap_ = ncap_;
+				}
+				unsigned long got_ = 0;
+				if (WinHttpReadData(req_, buf_ + used_, (unsigned long)want_, &got_) == 0 || got_ == 0) break;
+				used_ += got_;
+			}
+			job_->buf_ = buf_;
+			job_->len_ = (int32_t)used_;
+		}
+	}
+done:
+	if (req_ != nullptr) WinHttpCloseHandle(req_);
+	if (conn_ != nullptr) WinHttpCloseHandle(conn_);
+	if (session_ != nullptr) WinHttpCloseHandle(session_);
+	job_->httpStage_ = job_->err_ != 0 ? job_->httpStage_ : 0;
+}
+static unsigned long __stdcall hexaPoolWorker_(void*) {
+	for (;;) {
+		WaitForSingleObject(hexaPoolQueueSem_, 0xFFFFFFFFu);
+		hexaPoolLockEnter_();
+		HexaPoolJob_* job_ = hexaPoolQueueHead_;
+		if (job_ != nullptr) {
+			hexaPoolQueueHead_ = job_->next_;
+			if (hexaPoolQueueHead_ == nullptr) hexaPoolQueueTail_ = nullptr;
+			job_->next_ = nullptr;
+		}
+		hexaPoolLockExit_();
+		if (job_ == nullptr) continue;
+		if (job_->op_ == HEXA_POOL_OP_READFILE) hexaPoolExecReadFile_(job_);
+		else if (job_->op_ == HEXA_POOL_OP_WRITEFILE) hexaPoolExecWriteFile_(job_);
+		else if (job_->op_ == HEXA_POOL_OP_READDIR) hexaPoolExecReaddir_(job_);
+		else if (job_->op_ == HEXA_POOL_OP_STAT) hexaPoolExecStat_(job_);
+		else if (job_->op_ == HEXA_POOL_OP_HTTP) hexaPoolExecHttp_(job_);
+		else if (job_->op_ == HEXA_POOL_OP_PIPE_READ) hexaPoolExecPipeRead_(job_);
+		else if (job_->op_ == HEXA_POOL_OP_PIPE_WRITE) hexaPoolExecPipeWrite_(job_);
+		else job_->err_ = 87; // unknown op: settle fulfilled, owner reads err_
+		// Settle hinge: payload first, state flip last (release store).
+		// Always fulfilled in the skeleton — the descriptor's err_ carries
+		// failure and the owner-side wrapper throws (owner-thread Error
+		// construction; workers never allocate Hexa objects).
+		// value_ is the SENTINEL, never the raw buffer pointer: a
+		// pointer-as-Any payload gets hexaRef'd by await/.then temp
+		// machinery (rc_ lives at +8 — that silently increments payload
+		// byte 8). The descriptor is the delivery channel; the promise
+		// value is only a completion signal.
+		job_->promise_->value_ = (struct Any_*)(size_t)(&HexaNone_);
+		job_->promise_->reason_ = nullptr;
+		reinterpret_cast<std::atomic<int32_t>*>(&job_->promise_->state_)->exchange(1, std::memory_order_acq_rel);
+	}
+}
+// Logical cores available to this process (affinity-mask popcount, the
+// same basis as Node's os.availableParallelism()); 0 if unavailable.
+static int hexaPoolLogicalCores_(void) {
+	unsigned long long pm_ = 0;
+	unsigned long long sm_ = 0;
+	if (GetProcessAffinityMask((void*)(int64_t)-1, &pm_, &sm_)) {
+		unsigned long long m_ = pm_ != 0 ? pm_ : sm_;
+		int n_ = 0;
+		while (m_ != 0) {
+			n_ += (int)(m_ & 1ULL);
+			m_ >>= 1;
+		}
+		return n_;
+	}
+	return 0;
+}
+// Physical cores: one RelationProcessorCore entry per core in
+// GetLogicalProcessorInformationEx (only Relationship@0 / Size@4 are
+// read — the entry count IS the core count, no inner layout needed).
+// 0 if unavailable (caller falls back to the logical count).
+static int hexaPoolPhysicalCores_(void) {
+	unsigned long len_ = 0;
+	GetLogicalProcessorInformationEx(0, nullptr, &len_); // expected to fail, sizes len_
+	if (len_ == 0) return 0;
+	unsigned char* buf_ = (unsigned char*)malloc(len_);
+	if (buf_ == nullptr) return 0;
+	int cores_ = 0;
+	int ok_ = GetLogicalProcessorInformationEx(0, buf_, &len_);
+	if (ok_) {
+		unsigned long off_ = 0;
+		while (off_ + 8 <= len_) {
+			uint32_t rel_ = *(uint32_t*)(buf_ + off_);
+			uint32_t sz_ = *(uint32_t*)(buf_ + off_ + 4);
+			if (sz_ < 8) break;
+			if (rel_ == 0) cores_++; // RelationProcessorCore
+			off_ += sz_;
+		}
+	}
+	free(buf_);
+	return cores_;
+}
+// Proof line for pool sizing: stderr (console runs) + `pool.log` next to
+// the exe (GUI runs have no console). Appended once per ensure.
+static void hexaPoolLogLine_(const char* line_) {
+	fprintf(stderr, "%s\n", line_);
+	uint16_t wide_[1088];
+	unsigned long n_ = GetModuleFileNameW(nullptr, wide_, 1088);
+	if (n_ == 0 || n_ >= 1088) return;
+	unsigned long cut_ = n_;
+	while (cut_ > 0 && wide_[cut_ - 1] != (uint16_t)'\\' && wide_[cut_ - 1] != (uint16_t)'/') cut_--;
+	const char* tail_ = "pool.log";
+	unsigned long i_ = cut_;
+	while (*tail_ != '\0') wide_[i_++] = (uint16_t)(unsigned char)*tail_++;
+	wide_[i_] = 0;
+	char ansi_[1088];
+	if (WideCharToMultiByte(0, 0, wide_, -1, ansi_, (int)sizeof(ansi_), nullptr, nullptr) <= 0) return;
+	FILE* f_ = fopen(ansi_, "a");
+	if (f_ != nullptr) {
+		fprintf(f_, "%s\n", line_);
+		fclose(f_);
+	}
+}
+// Lazy pool bring-up on first spawn (spawn entry is owner-thread by design;
+// the CAS guard only matters for racing first spawns from multiple owners).
+// Worker count (explicit user formula, N = PHYSICAL cores so an 8-core /
+// 16-thread Ryzen lands on 16 workers; logical count is logged too):
+//   N <= 4 -> 8 (hard floor) | N <= 16 -> 2*N | else N
+// HEXA_POOL_WORKERS overrides (1..128).
+static void hexaPoolEnsure_(void) {
+	// Owner-thread entry by design (spawn called from the creating thread);
+	// plain guard — multi-owner first-spawn races are out of skeleton scope.
+	if (hexaPoolInited_) return;
+	hexaPoolInited_ = 1;
+	hexaPoolQueueSem_ = CreateSemaphoreW(nullptr, 0, 1048576, nullptr);
+	int logical_ = hexaPoolLogicalCores_();
+	int physical_ = hexaPoolPhysicalCores_();
+	if (physical_ <= 0) physical_ = logical_;
+	if (physical_ <= 0) physical_ = 4;
+	int formulaN_ = physical_;
+	int want_ = formulaN_ <= 4 ? 8 : (formulaN_ <= 16 ? 2 * formulaN_ : formulaN_);
+	const char* e_ = getenv("HEXA_POOL_WORKERS");
+	int override_ = 0;
+	if (e_ != nullptr) {
+		int v_ = atoi(e_);
+		if (v_ >= 1 && v_ <= 128) {
+			want_ = v_;
+			override_ = 1;
+		}
+	}
+	if (want_ < 1) want_ = 1;
+	if (want_ > 128) want_ = 128;
+	int created_ = 0;
+	for (int i_ = 0; i_ < want_; i_++) {
+		unsigned long tid_ = 0;
+		void* th_ = CreateThread(nullptr, 0, &hexaPoolWorker_, nullptr, 0, &tid_);
+		if (th_ != nullptr) {
+			created_++;
+			CloseHandle(th_);
+		}
+	}
+	char line_[256];
+	snprintf(line_, sizeof(line_), "[pool] workers created=%d requested=%d logicalCores=%d physicalCores=%d formulaN=%d branch=%s%s", created_, want_, logical_, physical_, formulaN_, formulaN_ <= 4 ? "floor8" : (formulaN_ <= 16 ? "2N" : "N"), override_ ? " HEXA_POOL_WORKERS-override" : "");
+	hexaPoolLogLine_(line_);
 }
 //#define Any_ void*
 //struct String_** Strings_ = nullptr;
@@ -906,6 +1866,17 @@ extern "C" {
 #endif
 static uint8_t hexaTagIsArray_(const void* tag_);
 #ifdef __cplusplus
+static HexaPoolJob_* hexaPoolFind_(void* promise_) {
+	hexaPoolLockEnter_();
+	HexaPoolJob_* found_ = nullptr;
+	for (HexaPoolJob_* j_ = hexaPoolAll_; j_ != nullptr; j_ = j_->allNext_) {
+		if ((void*)j_->promise_ == promise_) {
+			found_ = j_;
+			break;
+		}
+	}
+	hexaPoolLockExit_();
+	return found_;
 }
 #endif
 // Owner is a plain counter: EVERY counted slot holds a real header, because
@@ -932,7 +1903,338 @@ static struct HexaNone_ HexaNone_ = { nullptr, (int32_t)0, { 0, 0, 0, 0, 0, 0, 0
 static void hexaFillNone_(void** slots, size_t count) {
 	void* f_ = (void*)&HexaNone_;
 	for (size_t i_ = 0; i_ < count; i_++) slots[i_] = f_;
+// Copy a Hexa String's UTF-16 bytes into a fresh malloc'd, NUL-terminated
+// buffer (owner thread, while the String is alive); nullptr for empty/null.
+// The length is reported separately — WRITEFILE payloads can carry
+// embedded NULs and must not rely on the terminator.
+static uint16_t* hexaPoolCopyUtf16_(String_* s_, int32_t* lenOut_) {
+	*lenOut_ = 0;
+	const HexaStringMirror_* sm_ = (const HexaStringMirror_*)s_;
+	if (sm_ == nullptr || sm_->bytes_ == nullptr || sm_->length_ <= 0) return nullptr;
+	uint16_t* copy_ = (uint16_t*)malloc(((size_t)sm_->length_ + 1) * sizeof(uint16_t));
+	memcpy(copy_, sm_->bytes_, (size_t)sm_->length_ * sizeof(uint16_t));
+	copy_[sm_->length_] = 0;
+	*lenOut_ = sm_->length_;
+	return copy_;
 }
+// Acquire a descriptor + slot promise for `op_` (pool lock HELD on
+// return; the caller fills op fields, then hexaPoolCommit_ links the
+// descriptor into registry+queue and signals a worker). Slot promise
+// reuse: rc_ == 1 means only the slot's own share remains (previous job
+// done, owner dropped every reference) — reset in place. Otherwise
+// allocate a fresh promise and leave the old one untouched.
+static HexaPromiseBase* hexaPoolAcquire_(int32_t op_, HexaPoolJob_** jobOut_) {
+	hexaPoolEnsure_();
+	hexaPoolLockEnter_();
+	HexaPoolJob_* job_ = hexaPoolFree_;
+	if (job_ != nullptr) hexaPoolFree_ = job_->next_;
+	if (job_ == nullptr) {
+		job_ = (HexaPoolJob_*)malloc(sizeof(HexaPoolJob_));
+		memset(job_, 0, sizeof(*job_));
+	}
+	HexaPromiseBase* p_ = job_->promise_;
+	if (p_ == nullptr || p_->rc_ != 1) {
+		p_ = (HexaPromiseBase*)hexaNewPromiseAny_();
+	} else {
+		p_->state_ = 0;
+		p_->value_ = nullptr;
+		p_->reason_ = nullptr;
+		p_->rc_ = 2; // slot share + caller share (same convention as starters)
+	}
+	job_->promise_ = p_;
+	job_->op_ = op_;
+	job_->buf_ = nullptr;
+	job_->len_ = 0;
+	job_->err_ = 0;
+	job_->statAttrs_ = 0;
+	job_->statSize_ = 0;
+	job_->statMtimeMs_ = 0;
+	job_->pipe_ = nullptr;
+	job_->httpPort_ = 0;
+	job_->httpSecure_ = 0;
+	job_->timeoutMs_ = 0;
+	job_->httpStatus_ = 0;
+	job_->httpStage_ = 0;
+	job_->httpHeadersLen_ = 0;
+	job_->reqBodyLen_ = 0;
+	free(job_->path_);
+	free(job_->content_);
+	free(job_->httpMethod_);
+	free(job_->httpHost_);
+	free(job_->httpPath_);
+	free(job_->httpHeaders_);
+	free(job_->reqBody_);
+	free(job_->httpHeadersOut_);
+	job_->path_ = nullptr;
+	job_->content_ = nullptr;
+	job_->contentLen_ = 0;
+	job_->httpMethod_ = nullptr;
+	job_->httpHost_ = nullptr;
+	job_->httpPath_ = nullptr;
+	job_->httpHeaders_ = nullptr;
+	job_->reqBody_ = nullptr;
+	job_->httpHeadersOut_ = nullptr;
+	*jobOut_ = job_;
+	return p_;
+}
+// Link the filled descriptor into the registry + queue, drop the lock,
+// and signal one worker (lock must be held on entry).
+static void hexaPoolCommit_(HexaPoolJob_* job_) {
+	job_->allNext_ = hexaPoolAll_;
+	hexaPoolAll_ = job_;
+	job_->next_ = nullptr;
+	if (hexaPoolQueueTail_ != nullptr) hexaPoolQueueTail_->next_ = job_;
+	else hexaPoolQueueHead_ = job_;
+	hexaPoolQueueTail_ = job_;
+	hexaPoolLockExit_();
+	ReleaseSemaphore(hexaPoolQueueSem_, 1, nullptr);
+}
+// Copy a Hexa Buffer's bytes into a fresh malloc'd buffer (owner thread).
+static unsigned char* hexaPoolCopyBuffer_(void* buf_, int32_t* lenOut_) {
+	*lenOut_ = 0;
+	const HexaBufferMirror_* bm_ = (const HexaBufferMirror_*)buf_;
+	if (bm_ == nullptr || bm_->bytes_ == nullptr || bm_->length_ <= 0) return nullptr;
+	unsigned char* copy_ = (unsigned char*)malloc((size_t)bm_->length_);
+	memcpy(copy_, bm_->bytes_, (size_t)bm_->length_);
+	*lenOut_ = bm_->length_;
+	return copy_;
+}
+// Enqueue a path/content pool job; returns the (possibly slot-reused)
+// Promise<Any>*. `content_` is only used by WRITEFILE (nullptr otherwise).
+static void* hexaPoolEnqueue_(int32_t op_, String_* path_, String_* content_) {
+	HexaPoolJob_* job_ = nullptr;
+	HexaPromiseBase* p_ = hexaPoolAcquire_(op_, &job_);
+	{
+		int32_t pathLen_ = 0;
+		job_->path_ = hexaPoolCopyUtf16_(path_, &pathLen_);
+		if (content_ != nullptr) job_->content_ = hexaPoolCopyUtf16_(content_, &job_->contentLen_);
+	}
+	hexaPoolCommit_(job_);
+	return (void*)p_;
+}
+// Spawn a pool ReadFile job; returns the (possibly slot-reused) Promise<Any>*.
+extern "C" void* hexaPoolReadFileCached_(String_* path_) {
+	return hexaPoolEnqueue_(HEXA_POOL_OP_READFILE, path_, nullptr);
+}
+// Spawn a pool WriteFile job (content copied at enqueue, UTF-8 conversion
+// and the write itself on the worker); returns the slot Promise<Any>*.
+extern "C" void* hexaPoolWriteFileCached_(String_* path_, String_* content_) {
+	return hexaPoolEnqueue_(HEXA_POOL_OP_WRITEFILE, path_, content_);
+}
+// Spawn a pool Readdir job (packed-entry buffer in buf_); slot promise.
+extern "C" void* hexaPoolReaddirCached_(String_* path_) {
+	return hexaPoolEnqueue_(HEXA_POOL_OP_READDIR, path_, nullptr);
+}
+// Spawn a pool Stat job (stat fields on the descriptor); slot promise.
+extern "C" void* hexaPoolStatCached_(String_* path_) {
+	return hexaPoolEnqueue_(HEXA_POOL_OP_STAT, path_, nullptr);
+}
+// Spawn ONE raw HTTP round trip (no redirect follow — the Hexa wrapper
+// loops). String args are copied at enqueue (owner thread); the body
+// Buffer's bytes are copied too. Result: httpStatus_/httpStage_ +
+// headersOut_ + body in buf_/len_ (take-result).
+extern "C" void* hexaPoolHttpCached_(String_* method_, String_* host_, String_* path_, String_* headers_, void* bodyBuf_, int32_t timeoutMs_, int32_t secure_, int32_t port_) {
+	HexaPoolJob_* job_ = nullptr;
+	HexaPromiseBase* p_ = hexaPoolAcquire_(HEXA_POOL_OP_HTTP, &job_);
+	int32_t dummy_ = 0;
+	job_->httpMethod_ = hexaPoolCopyUtf16_(method_, &dummy_);
+	job_->httpHost_ = hexaPoolCopyUtf16_(host_, &dummy_);
+	job_->httpPath_ = hexaPoolCopyUtf16_(path_, &dummy_);
+	job_->httpHeaders_ = hexaPoolCopyUtf16_(headers_, &dummy_);
+	job_->reqBody_ = hexaPoolCopyBuffer_(bodyBuf_, &job_->reqBodyLen_);
+	job_->timeoutMs_ = timeoutMs_;
+	job_->httpSecure_ = secure_;
+	job_->httpPort_ = port_;
+	hexaPoolCommit_(job_);
+	return (void*)p_;
+}
+// Spawn one blocking pipe read (≤64 KiB); result bytes in buf_/len_.
+extern "C" void* hexaPoolPipeReadCached_(int64_t handle_) {
+	HexaPoolJob_* job_ = nullptr;
+	HexaPromiseBase* p_ = hexaPoolAcquire_(HEXA_POOL_OP_PIPE_READ, &job_);
+	job_->pipe_ = (void*)(size_t)handle_;
+	hexaPoolCommit_(job_);
+	return (void*)p_;
+}
+// Spawn one blocking pipe write of the Buffer payload copy.
+extern "C" void* hexaPoolPipeWriteCached_(int64_t handle_, void* buf_) {
+	HexaPoolJob_* job_ = nullptr;
+	HexaPromiseBase* p_ = hexaPoolAcquire_(HEXA_POOL_OP_PIPE_WRITE, &job_);
+	job_->pipe_ = (void*)(size_t)handle_;
+	job_->reqBody_ = hexaPoolCopyBuffer_(buf_, &job_->reqBodyLen_);
+	hexaPoolCommit_(job_);
+	return (void*)p_;
+}
+// Owner-side raw-memory helpers for Hexa wrappers (Buffer materialization
+// from take-result pointers): plain memcpy/free, no Hexa heap involved.
+extern "C" void hexaMemcpyRaw_(int64_t dst_, int64_t src_, int64_t n_) {
+	if (dst_ != 0 && src_ != 0 && n_ > 0) memcpy((void*)(size_t)dst_, (const void*)(size_t)src_, (size_t)n_);
+}
+extern "C" void hexaFreeRaw_(int64_t p_) {
+	free((void*)(size_t)p_);
+}
+extern "C" int32_t hexaPoolResultLen_(void* promise_) {
+	HexaPoolJob_* j_ = hexaPoolFind_(promise_);
+	return j_ != nullptr ? j_->len_ : 0;
+}
+extern "C" int32_t hexaPoolResultError_(void* promise_) {
+	HexaPoolJob_* j_ = hexaPoolFind_(promise_);
+	return j_ != nullptr ? (int32_t)j_->err_ : 87;
+}
+// READDIR result accessors (owner thread): the packed walk buffer is
+// parsed per call — header count, then [len, isDir, name...] records.
+static const unsigned char* hexaPoolEntryPtr_(HexaPoolJob_* j_, int32_t idx_, int32_t* lenOut_, int32_t* dirOut_) {
+	if (j_ == nullptr || j_->buf_ == nullptr || idx_ < 0) return nullptr;
+	int32_t count_ = *(const int32_t*)j_->buf_;
+	if (idx_ >= count_) return nullptr;
+	const unsigned char* p_ = j_->buf_ + 4;
+	for (int32_t i_ = 0; i_ < idx_; i_++) {
+		int32_t l_ = *(const int32_t*)p_;
+		p_ += 8 + (size_t)(l_ > 0 ? l_ : 0) * sizeof(uint16_t);
+	}
+	if (lenOut_ != nullptr) *lenOut_ = *(const int32_t*)p_;
+	if (dirOut_ != nullptr) *dirOut_ = *(const int32_t*)(p_ + 4);
+	return p_ + 8;
+}
+extern "C" int32_t hexaPoolResultCount_(void* promise_) {
+	HexaPoolJob_* j_ = hexaPoolFind_(promise_);
+	if (j_ == nullptr || j_->buf_ == nullptr) return 0;
+	return *(const int32_t*)j_->buf_;
+}
+extern "C" int32_t hexaPoolEntryLen_(void* promise_, int32_t idx_) {
+	int32_t len_ = 0;
+	hexaPoolEntryPtr_(hexaPoolFind_(promise_), idx_, &len_, nullptr);
+	return len_;
+}
+extern "C" int32_t hexaPoolEntryIsDir_(void* promise_, int32_t idx_) {
+	int32_t dir_ = 0;
+	hexaPoolEntryPtr_(hexaPoolFind_(promise_), idx_, nullptr, &dir_);
+	return dir_;
+}
+// Owner-thread materialization of one entry name (fresh String per call).
+extern "C" String_* hexaPoolEntryName_(void* promise_, int32_t idx_) {
+	int32_t len_ = 0;
+	const unsigned char* nameW_ = hexaPoolEntryPtr_(hexaPoolFind_(promise_), idx_, &len_, nullptr);
+	if (nameW_ == nullptr || len_ <= 0) return String_$fromUTF16z_((const uint16_t*)L"");
+	// +1 slot: fromUTF16OwnH writes buf[chars] = 0 (terminator) — an
+	// exact-size buffer overflows the heap by one uint16 (the readFile
+	// materializer in hexaStringFromUtf8Bytes_ already sizes +1).
+	uint16_t* copy_ = (uint16_t*)malloc(((size_t)len_ + 1) * sizeof(uint16_t));
+	memcpy(copy_, nameW_, (size_t)len_ * sizeof(uint16_t));
+	copy_[len_] = 0;
+	return String_$fromUTF16Own_(copy_, len_); // adopts copy_
+}
+// STAT result accessors (owner thread).
+extern "C" int32_t hexaPoolStatAttrs_(void* promise_) {
+	HexaPoolJob_* j_ = hexaPoolFind_(promise_);
+	return j_ != nullptr ? (int32_t)j_->statAttrs_ : 0;
+}
+extern "C" double hexaPoolStatSize_(void* promise_) {
+	HexaPoolJob_* j_ = hexaPoolFind_(promise_);
+	return j_ != nullptr ? j_->statSize_ : 0;
+}
+extern "C" double hexaPoolStatMtimeMs_(void* promise_) {
+	HexaPoolJob_* j_ = hexaPoolFind_(promise_);
+	return j_ != nullptr ? j_->statMtimeMs_ : 0;
+}
+// HTTP result accessors (owner thread).
+extern "C" int32_t hexaPoolHttpStatus_(void* promise_) {
+	HexaPoolJob_* j_ = hexaPoolFind_(promise_);
+	return j_ != nullptr ? j_->httpStatus_ : 0;
+}
+extern "C" int32_t hexaPoolHttpStage_(void* promise_) {
+	HexaPoolJob_* j_ = hexaPoolFind_(promise_);
+	return j_ != nullptr ? j_->httpStage_ : 0;
+}
+// Raw headers -> Hexa String (trailing NUL wchars trimmed; the +1 slot
+// is for String_$fromUTF16Own_'s terminator write, as in EntryName).
+extern "C" String_* hexaPoolHttpHeaders_(void* promise_) {
+	HexaPoolJob_* j_ = hexaPoolFind_(promise_);
+	if (j_ == nullptr || j_->httpHeadersOut_ == nullptr || j_->httpHeadersLen_ <= 0) return String_$fromUTF16z_((const uint16_t*)L"");
+	int32_t chars_ = j_->httpHeadersLen_ / 2;
+	while (chars_ > 0 && j_->httpHeadersOut_[chars_ - 1] == 0) chars_--;
+	if (chars_ <= 0) return String_$fromUTF16z_((const uint16_t*)L"");
+	uint16_t* copy_ = (uint16_t*)malloc(((size_t)chars_ + 1) * sizeof(uint16_t));
+	memcpy(copy_, j_->httpHeadersOut_, (size_t)chars_ * sizeof(uint16_t));
+	copy_[chars_] = 0;
+	return String_$fromUTF16Own_(copy_, chars_); // adopts copy_
+}
+// Ownership transfer of the result buffer (descriptor keeps no pointer after).
+extern "C" int64_t hexaPoolTakeResult_(void* promise_) {
+	hexaPoolLockEnter_();
+	unsigned char* b_ = nullptr;
+	for (HexaPoolJob_* j_ = hexaPoolAll_; j_ != nullptr; j_ = j_->allNext_) {
+		if ((void*)j_->promise_ == promise_) {
+			b_ = j_->buf_;
+			j_->buf_ = nullptr;
+			break;
+		}
+	}
+	hexaPoolLockExit_();
+	return (int64_t)(size_t)b_;
+}
+// Recycle the descriptor (frees path/content copies + any untaken buffer;
+// the cached slot promise stays for reuse). Buffer already taken is the caller's.
+extern "C" void hexaPoolReleaseJob_(void* promise_) {
+	hexaPoolLockEnter_();
+	HexaPoolJob_* found_ = nullptr;
+	HexaPoolJob_** pp_ = &hexaPoolAll_;
+	while (*pp_ != nullptr) {
+		if ((void*)(*pp_)->promise_ == promise_) {
+			found_ = *pp_;
+			*pp_ = found_->allNext_;
+			break;
+		}
+		pp_ = &(*pp_)->allNext_;
+	}
+	if (found_ != nullptr) {
+		free(found_->path_);
+		free(found_->content_);
+		free(found_->httpMethod_);
+		free(found_->httpHost_);
+		free(found_->httpPath_);
+		free(found_->httpHeaders_);
+		free(found_->reqBody_);
+		free(found_->httpHeadersOut_);
+		free(found_->buf_);
+		found_->path_ = nullptr;
+		found_->content_ = nullptr;
+		found_->contentLen_ = 0;
+		found_->httpMethod_ = nullptr;
+		found_->httpHost_ = nullptr;
+		found_->httpPath_ = nullptr;
+		found_->httpHeaders_ = nullptr;
+		found_->reqBody_ = nullptr;
+		found_->reqBodyLen_ = 0;
+		found_->httpHeadersOut_ = nullptr;
+		found_->httpHeadersLen_ = 0;
+		found_->pipe_ = nullptr;
+		found_->buf_ = nullptr;
+		found_->next_ = hexaPoolFree_;
+		hexaPoolFree_ = found_;
+	}
+	hexaPoolLockExit_();
+}
+// Owner-thread materialization: UTF-8 bytes -> Hexa String; frees the buffer.
+extern "C" String_* hexaStringFromUtf8Bytes_(int64_t ptr_, int32_t len_) {
+	unsigned char* buf_ = (unsigned char*)(size_t)ptr_;
+	if (buf_ == nullptr || len_ <= 0) {
+		free(buf_);
+		return String_$fromUTF16z_((const uint16_t*)L"");
+	}
+	int n_ = MultiByteToWideChar(65001u, 0, (const char*)buf_, len_, nullptr, 0);
+	if (n_ <= 0) {
+		free(buf_);
+		return String_$fromUTF16z_((const uint16_t*)L"");
+	}
+	uint16_t* w_ = (uint16_t*)malloc(((size_t)n_ + 1) * sizeof(uint16_t));
+	MultiByteToWideChar(65001u, 0, (const char*)buf_, len_, w_, n_);
+	String_* s_ = String_$fromUTF16Own_(w_, n_); // adopts w_
+	free(buf_);
+	return s_;
+}
+#endif // _WIN32
+#endif // HEXA_THREAD_POOL
 // Sentinel-filling slot allocation (malloc under the hood) — the replacement
 // for `calloc` wherever slots hold nullable managed values.
 static void* hexaSlotsAlloc(size_t count) {
